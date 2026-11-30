@@ -2985,10 +2985,10 @@ async function downloadPopularityCreatives(
     )
     .slice(0, videoCount);
   if (cards.length < videoCount) {
-    throw new AppError(
-      "BIGSPY_INSUFFICIENT_CREATIVES",
-      `短剧“${selection.title}”需要 ${videoCount} 个视频，BigSpy 第一页只找到 ${cards.length} 个`,
+    warn(
+      `[BIGSPY_INSUFFICIENT_CREATIVES] 短剧“${selection.title}”需要 ${videoCount} 个视频，BigSpy 第一页只找到 ${cards.length} 个，跳过该短剧`,
     );
+    return [];
   }
 
   const result: DownloadedCreative[] = [];
@@ -6890,13 +6890,27 @@ async function main(): Promise<void> {
           log(
             `BigSpy 同一标签页下载短剧（${index + 1}/${pendingSelections.length}）：${selection.title}，每部 ${config.automation.videosPerDrama} 个视频`,
           );
-          const downloaded = await downloadPopularityCreatives(
-            bigSpyTab,
-            selection,
-            options,
-            config.automation.videosPerDrama,
-          );
-          creativeByTitle.set(normalizedTitle(selection.title), downloaded);
+          try {
+            const downloaded = await downloadPopularityCreatives(
+              bigSpyTab,
+              selection,
+              options,
+              config.automation.videosPerDrama,
+            );
+            creativeByTitle.set(normalizedTitle(selection.title), downloaded);
+          } catch (error) {
+            const message = (error as Error).message;
+            if (
+              /BIGSPY_(NO_RESULTS|INSUFFICIENT_CREATIVES)|未找到短剧|搜索结果未包含目标短剧/i.test(
+                message,
+              )
+            ) {
+              warn(`BigSpy 没有可用视频，跳过短剧“${selection.title}”：${message}`);
+              creativeByTitle.set(normalizedTitle(selection.title), []);
+              continue;
+            }
+            throw error;
+          }
         }
       } finally {
         await bigSpyTab.close();
@@ -6907,18 +6921,23 @@ async function main(): Promise<void> {
     for (const selection of selections) {
       const downloaded = creativeByTitle.get(normalizedTitle(selection.title));
       if (!downloaded || downloaded.length !== config.automation.videosPerDrama) {
-        throw new AppError(
-          "SOURCE_TASKS_INCOMPLETE",
-          `短剧“${selection.title}”需要 ${config.automation.videosPerDrama} 个视频，实际得到 ${downloaded?.length || 0} 个`,
+        warn(
+          `短剧“${selection.title}”只有 ${downloaded?.length || 0}/${config.automation.videosPerDrama} 个视频，跳过该短剧并继续`,
         );
+        continue;
       }
       for (const creative of downloaded) {
         batch.push({ selection, creative });
       }
     }
 
+    if (batch.length === 0) {
+      log("本次采集到的短剧均没有可用视频，正常结束，不执行 Facebook 发布");
+      return;
+    }
+
     log(
-      `王牌智媒 / BigSpy 任务全部完成：${selections.length} 部短剧，共 ${batch.length} 个视频`,
+      `王牌智媒 / BigSpy 可发布素材准备完成：${batch.length} 个视频`,
     );
     for (const [index, item] of batch.entries()) {
       log(
