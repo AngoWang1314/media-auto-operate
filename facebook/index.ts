@@ -291,9 +291,9 @@ function parseArgs(argv: string[]): CliOptions {
     } else if (arg.startsWith("--delay-max-ms=")) {
       options.delayMaxMs = Number(arg.slice(15));
     } else if (arg.startsWith("--worker-account=")) {
-      options.workerAccount = cleanText(arg.slice(18));
+      options.workerAccount = cleanText(arg.slice("--worker-account=".length));
     } else if (arg.startsWith("--batch-file=")) {
-      options.batchFile = path.resolve(arg.slice(13));
+      options.batchFile = path.resolve(arg.slice("--batch-file=".length));
     } else {
       throw new AppError("BAD_ARGUMENT", `未知参数：${arg}`);
     }
