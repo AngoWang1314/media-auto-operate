@@ -1,0 +1,124 @@
+1203:  async clickCenter(
+1227:          const x = rect.left + rect.width / 2;
+1228:          const y = rect.top + rect.height / 2;
+1231:            key: [Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)].join(':'),
+1263:      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+1287:    await this.action({ kind: "mouse-move", x: point.x, y: point.y });
+1289:    await this.action({ kind: "mouse-down", button: "left" });
+1291:    await this.action({ kind: "mouse-up", button: "left" });
+1374:        clientX: rect.left + rect.width / 2,
+1375:        clientY: rect.top + rect.height / 2,
+1500:    await this.clickCenter(selector).catch(() => undefined);
+1515:      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+1545:        rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+1983:          const delta = rect.top - desiredTop;
+1998:          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+2924:    await api.clickCenter(selector);
+2968:    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+2971:  await api.action({ kind: "mouse-move", x: point.x, y: point.y });
+2972:  await api.action({ kind: "mouse-down", button: "left" });
+2973:  await api.action({ kind: "mouse-up", button: "left" });
+3255:    await api.clickCenter(selector);
+3413:            await api.clickCenter(cardPromotionSelector);
+3509:      return rect.top < 140 &&
+3629:      await api.clickCenter(toolSelector, 0, true);
+3670:      await api.clickCenter(shortDramaLabelSelector, 0, true);
+3681:  await api.action({ kind: "mouse-move", x: 1100, y: 680 }).catch(() => undefined);
+3773:        Math.abs(rect.left - inputRect.right) +
+3774:        Math.abs(rect.top - inputRect.top) +
+3775:        (rect.left < inputRect.left ? 1000 : 0);
+3798:            rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+3806:    await api.clickCenter(searchButtonSelector, 0, true);
+4070:        rect.left + rect.width / 2,
+4071:        rect.top + rect.height / 2,
+4114:    await api.clickCenter(selector);
+4217:    await api.action({ kind: "mouse-move", x: point.x, y: point.y });
+4218:    await api.action({ kind: "mouse-down", button: "left" });
+4219:    await api.action({ kind: "mouse-up", button: "left" });
+5020:        rect.right > 0 && rect.left < innerWidth &&
+5021:        rect.bottom > 0 && rect.top < innerHeight &&
+5060:      await api.clickCenter(selector);
+5072:        return rect.top < 120 &&
+5073:          rect.right > innerWidth - 100 &&
+5115:          rect.right > 0 && rect.left < innerWidth &&
+5116:          rect.bottom > 0 && rect.top < innerHeight &&
+5127:        return rect.top < 120 &&
+5128:          rect.right > innerWidth - 100 &&
+5146:      return rect.top < 120 &&
+5147:        rect.right > innerWidth - 100 &&
+5157:        rect.right > 0 && rect.left < innerWidth &&
+5158:        rect.bottom > 0 && rect.top < innerHeight &&
+5198:          return rect.top < 120 &&
+5199:            rect.right > innerWidth - 100 &&
+5338:      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+5344:      await api.action({ kind: "mouse-move", x: checkboxX, y: checkboxY });
+5345:      await api.action({ kind: "mouse-down", button: "left" });
+5346:      await api.action({ kind: "mouse-up", button: "left" });
+5646:      return rect.top < 120 &&
+5647:        rect.right > innerWidth - 100 &&
+5654:        right.getBoundingClientRect().right - left.getBoundingClientRect().right,
+5740:        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+5743:        await api.action({ kind: "mouse-move", x: point.x, y: point.y });
+5744:        await api.action({ kind: "mouse-down", button: "left" });
+5745:        await api.action({ kind: "mouse-up", button: "left" });
+5788:        return rect.x < 400 &&
+5789:          rect.y >= 80 && rect.y <= 350 &&
+5850:        return rect.x < 400 && rect.y >= 80 && rect.y <= 180 &&
+5884:        return rect.top < 120 &&
+5885:          rect.right > innerWidth - 100 &&
+5903:        rect.bottom > 0 && rect.top < innerHeight &&
+5928:    await api.clickCenter(accountSelector).catch(() => undefined);
+5993:    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+5998:      { kind: "mouse-move", x: directSwitchPoint.x, y: directSwitchPoint.y },
+5999:      { kind: "mouse-down", button: "left" },
+6000:      { kind: "mouse-up", button: "left" },
+6028:    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+6037:    { kind: "mouse-move", x: seeAllPoint.x, y: seeAllPoint.y },
+6038:    { kind: "mouse-down", button: "left" },
+6039:    { kind: "mouse-up", button: "left" },
+6104:      point: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
+6124:    { kind: "mouse-move", x: target.point.x, y: target.point.y },
+6125:    { kind: "mouse-down", button: "left" },
+6126:    { kind: "mouse-up", button: "left" },
+6157:    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+6162:      { kind: "mouse-move", x: confirmPoint.x, y: confirmPoint.y },
+6163:      { kind: "mouse-down", button: "left" },
+6164:      { kind: "mouse-up", button: "left" },
+6321:        rect.left > innerWidth * 0.15 &&
+6322:        rect.right < innerWidth * 0.85;
+6919:          rect.right > 0 && rect.left < innerWidth &&
+6920:          rect.bottom > 0 && rect.top < innerHeight;
+6957:        (rect.top >= innerHeight * 0.45 ? 1000 : 0) +
+6959:        rect.bottom / 10 + rect.right / 100;
+6969:    await api.clickCenter(selector);
+7030:        return rect.top < 120 &&
+7031:          rect.right > innerWidth - 100 &&
+7181:  await api.clickCenter(bioEntrySelector).catch(async () => {
+7211:  await api.clickCenter(bioInputSelector);
+7254:      return rect.top > 100 && rect.width >= 150 && rect.height >= 20 &&
+7296:    await api.clickCenter(cityButtonSelector).catch(async () => {
+7358:          rect.bottom > 0 && rect.top < innerHeight &&
+7480:      { kind: "mouse-move", x: state.primaryPoint.x, y: state.primaryPoint.y },
+7481:      { kind: "mouse-down", button: "left" },
+7482:      { kind: "mouse-up", button: "left" },
+7936:          rect.x < 420 &&
+7971:      await api.clickCenter(optionSelector);
+7988:        rect.x < 400 &&
+8006:          rect.x < 400 &&
+8014:  await api.clickCenter(createButtonSelector);
+8020:         rect.left > innerWidth * 0.1 &&
+8021:         rect.right < innerWidth * 0.9 &&
+8313:       return rect.x > 500 && rect.y < 600 &&
+8331:      return visible(el) && rect.x > 500 && rect.y < 600;
+8335:        right.getBoundingClientRect().top - left.getBoundingClientRect().top,
+8399:       return rect.x > 500 && rect.y < 600 &&
+8411:      return rect.x > 500 && rect.y < 600 &&
+8416:        right.getBoundingClientRect().top - left.getBoundingClientRect().top,
+8466:       return rect.top > 80 && rect.width >= 150 && rect.height >= 20;
+8481:      return rect.top > 80 && rect.width >= 150 && rect.height >= 20 &&
+8493:        return rect.top > 80 && rect.width >= 150 && rect.height >= 20 &&
+8782:          (rect.top >= innerHeight * 0.45 ? 1000 : 0) +
+8784:          rect.bottom / 10 + rect.right / 100;
+8794:              x: Math.round(rect.left + rect.width / 2),
+8795:              y: Math.round(rect.top + rect.height / 2),
+9020:        await api.clickCenter(doneSelector, 0, true);

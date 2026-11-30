@@ -6,3 +6,4 @@ videos/*.part.json
 videos/*.mov
 videos/*.webm
 videos/publish-state.json
+videos/source-cache.json

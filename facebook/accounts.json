@@ -4,15 +4,98 @@
     "password": "123456"
   },
   "bigspy": {
-    "account": "angowang1314@gmail.com",
+    "account": "835426709@qq.com",
     "password": "Bs12345678"
   },
   "facebook": [
     {
+      "username": "61590702594108",
+      "password": "YfMmTM1vpB46",
+      "2fa": "SVSZCXWMK247PMMNY4WQDXKXWU2CWDFF",
+      "profileId": "prof_a4c37dda",
+      "lastPublishedDate": "",
+      "needVerify": true
+    },
+    {
+      "username": "61576721188629",
+      "password": "iyBz0lXvkErw",
+      "2fa": "NDBLKUH2CLSRB2SFYWGEG5ULMGTNOPBA",
+      "profileId": "prof_4c741ef6",
+      "lastPublishedDate": "2026-12-12",
+      "reelsComposerUrls": {
+        "61596443375367": "https://business.facebook.com/latest/reels_composer/?ref=biz_web_home_post_to_multiple_pages&asset_id=1484408151417889&context_ref=HOME"
+      },
+      "needVerify": false
+    },
+    {
       "username": "61590676255564",
       "password": "i1CPYyPQ3JaR",
       "2fa": "P3FTXCVFU4UT7NQOOCFGBXZ6REPEXGDN",
-      "profileId": "prof_7874d10c"
+      "profileId": "prof_7874d10c",
+      "lastPublishedDate": "2026-12-10",
+      "needVerify": false,
+      "reelsComposerUrls": {
+        "61596977584333": "https://business.facebook.com/latest/reels_composer/?ref=biz_web_home_post_to_multiple_pages&asset_id=1499273303267142&context_ref=HOME"
+      }
+    },
+    {
+      "username": "61590416946701",
+      "password": "klwOnXKQblu4",
+      "2fa": "RVDOTMYWJG4EO6AGPJ3ZBV7JHWWLOYKQ",
+      "profileId": "prof_5da962d8",
+      "lastPublishedDate": "2026-12-10",
+      "needVerify": false,
+      "reelsComposerUrls": {
+        "61596960514284": "https://business.facebook.com/latest/reels_composer/?ref=biz_web_home_post_to_multiple_pages&asset_id=1408965648977590&context_ref=HOME"
+      }
+    },
+    {
+      "username": "61593948523793",
+      "password": "Homnay08/09/@2026",
+      "2fa": "ZMZ2N3SSAVWCIGB7FBZFGF23BKYQWLZP",
+      "profileId": "prof_4e2f169d",
+      "lastPublishedDate": "",
+      "needVerify": true
+    },
+    {
+      "username": "61596817209115",
+      "password": "m1Q8NfPngM2",
+      "2fa": "WT7UYSPSQUJPZNZP",
+      "profileId": "prof_86f10e55",
+      "lastPublishedDate": "",
+      "needVerify": true
+    },
+    {
+      "username": "61594318676788",
+      "password": "Homnay08/09/@2026",
+      "2fa": "BTCERNGU6SQFA7GY4YNHSRSNBVEMR47Q",
+      "profileId": "prof_f89fc83e",
+      "lastPublishedDate": "",
+      "needVerify": true
+    },
+    {
+      "username": "61594185356991",
+      "password": "Homnay05/09/@2026",
+      "2fa": "LP5JWJDNOKBKVTYV",
+      "profileId": "prof_00b34317",
+      "lastPublishedDate": "",
+      "needVerify": true
+    },
+    {
+      "username": "61564508646824",
+      "password": "vI24TTBRFF7U",
+      "2fa": "GTFSMZ7HY4Y75TQPJWU7JSNKERKDFYRT",
+      "profileId": "prof_9067d621",
+      "lastPublishedDate": "",
+      "needVerify": true
+    },
+    {
+      "username": "61566017983500",
+      "password": "vvYWdEnlzi2Y",
+      "2fa": "QI5JIIBMDCIJYR64QCWDVEURJTWATGJZ",
+      "profileId": "prof_53d2395a",
+      "lastPublishedDate": "",
+      "needVerify": true
     }
   ]
 }

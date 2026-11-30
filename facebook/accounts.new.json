@@ -1,0 +1,67 @@
+{
+  "wangpaizhimei": {
+    "account": "15920334885",
+    "password": "123456"
+  },
+  "bigspy": {
+    "account": "jungle_c@163.com",
+    "password": "Asdf1212"
+  },
+  "facebook": [
+    {
+      "username": "61576865751442",
+      "password": "XIlAnl8jrDJg",
+      "2fa": "QUUM LRD4 RD3M TBMW H2RY THRO 4FSN Y5NH",
+      "profileId": "prof_a4c37dda",
+      "lastPublishedDate": "",
+      "needVerify": true
+    },
+    {
+      "username": "61576706310104",
+      "password": "7qx1JscuySsL",
+      "2fa": "YWSN 2LUE HZAM QDHI 2U4M I6BO S4GI 5MOG",
+      "profileId": "prof_0dce7740",
+      "lastPublishedDate": "2026-12-10",
+      "needVerify": true,
+      "reelsComposerUrls": {
+        "61596977584333": "https://business.facebook.com/latest/reels_composer/?ref=biz_web_home_post_to_multiple_pages&asset_id=1499273303267142&context_ref=HOME"
+      }
+    },
+    {
+      "username": "61576706310104",
+      "password": "7qx1JscuySsL",
+      "2fa": "YWSN 2LUE HZAM QDHI 2U4M I6BO S4GI 5MOG",
+      "profileId": "prof_da0f11df",
+      "lastPublishedDate": "",
+      "needVerify": true
+    },
+    {
+      "username": "61576721188629",
+      "password": "iyBz0lXvkErw",
+      "2fa": "NDBL KUH2 CLSR B2SF YWGE G5UL MGTN OPBA",
+      "profileId": "prof_4c741ef6",
+      "lastPublishedDate": ""
+    },
+    {
+      "username": "61576682550244",
+      "password": "l8IjygtbD5zx",
+      "2fa": "WH6M QRVI T7LA UL3J 3O4F G2P4 3C4H HCOY",
+      "profileId": "",
+      "lastPublishedDate": ""
+    },
+    {
+      "username": "61576718278479",
+      "password": "ynXhkAEhdkNs",
+      "2fa": "KJ7S WH3Z PG7G 5ISJ RXPO QND5 GN7V FLBY",
+      "profileId": "",
+      "lastPublishedDate": ""
+    },
+    {
+      "username": "61576686120354",
+      "password": "0Whl2Ej3eUpM",
+      "2fa": "2VFG ZUNV H5GJ UOSU U3BJ F7VS RUEO WUU5",
+      "profileId": "",
+      "lastPublishedDate": ""
+    }
+  ]
+}
