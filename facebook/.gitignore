@@ -1,0 +1,8 @@
+.pinchtab/
+logs/
+videos/*.mp4
+videos/*.part
+videos/*.part.json
+videos/*.mov
+videos/*.webm
+videos/publish-state.json

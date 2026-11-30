@@ -1,0 +1,16 @@
+{
+  "name": "facebook-short-drama-publisher",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node --experimental-strip-types index.ts",
+    "check-config": "node --experimental-strip-types index.ts --check-config",
+    "prepare": "node --experimental-strip-types index.ts --prepare-only",
+    "publish": "node --experimental-strip-types index.ts --yes",
+    "syntax-check": "node --experimental-strip-types --check index.ts"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  }
+}
