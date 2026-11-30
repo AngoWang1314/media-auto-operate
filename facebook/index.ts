@@ -30,9 +30,12 @@ import { fileURLToPath } from "node:url";
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ACCOUNTS_PATH = path.join(SCRIPT_DIR, "accounts.json");
 const HOMEPAGES_PATH = path.join(SCRIPT_DIR, "homepages.json");
+const AUTOMATION_CONFIG_PATH = path.join(SCRIPT_DIR, "config.json");
 const VIDEOS_DIR = path.join(SCRIPT_DIR, "videos");
 const PUBLISHED_PATH = path.join(VIDEOS_DIR, "published.json");
-const PUBLISH_STATE_PATH = path.join(VIDEOS_DIR, "publish-state.json");
+const PUBLISH_STATE_PATH = process.env.PINCHTAB_PUBLISH_STATE_PATH
+  ? path.resolve(process.env.PINCHTAB_PUBLISH_STATE_PATH)
+  : path.join(VIDEOS_DIR, "publish-state.json");
 const SOURCE_PROFILE_PATH = path.join(SCRIPT_DIR, "source-profile.json");
 const FACEBOOK_LOGO_PATH = path.join(SCRIPT_DIR, "logo.jpg");
 const RUNTIME_DIR = path.join(SCRIPT_DIR, ".pinchtab");
@@ -52,8 +55,6 @@ const PROFILE_START_TIMEOUT_MS = 180_000;
 const PERSISTED_INSTANCE_PROBE_TIMEOUT_MS = 12_000;
 const BIGSPY_DETAIL_TIMEOUT_MS = 180_000;
 const BIGSPY_RESULT_TIMEOUT_MS = 120_000;
-const DRAMA_DOWNLOAD_COUNT = 3;
-const DRAMA_PAGE_TARGET_COUNT = 5;
 const FACEBOOK_PAGES_URL =
   "https://www.facebook.com/pages/?category=your_pages&ref=bookmarks";
 const FACEBOOK_PAGE_CREATE_URL =
@@ -71,6 +72,7 @@ interface FacebookAccount {
   twoFactorSecret?: string;
   otpSecret?: string;
   profileId?: string;
+  lastPublishedDate?: string;
   homepages?: HomepageDraft[];
 }
 
@@ -87,6 +89,13 @@ interface HomepageDraft {
   sign?: string;
   id?: string;
   url?: string;
+}
+
+interface AutomationConfig {
+  dramaSelectionCount: number;
+  videosPerDrama: number;
+  facebookPagesPerAccount: number;
+  maxFacebookAccountProcesses: number;
 }
 
 interface DramaSelection {
@@ -168,6 +177,8 @@ interface CliOptions {
   maxResultPages: number;
   delayMinMs: number;
   delayMaxMs: number;
+  workerAccount?: string;
+  batchFile?: string;
 }
 
 class AppError extends Error {
@@ -279,6 +290,10 @@ function parseArgs(argv: string[]): CliOptions {
       options.delayMinMs = Number(arg.slice(15));
     } else if (arg.startsWith("--delay-max-ms=")) {
       options.delayMaxMs = Number(arg.slice(15));
+    } else if (arg.startsWith("--worker-account=")) {
+      options.workerAccount = cleanText(arg.slice(18));
+    } else if (arg.startsWith("--batch-file=")) {
+      options.batchFile = path.resolve(arg.slice(13));
     } else {
       throw new AppError("BAD_ARGUMENT", `未知参数：${arg}`);
     }
@@ -303,6 +318,12 @@ function parseArgs(argv: string[]): CliOptions {
   ) {
     throw new AppError("BAD_ARGUMENT", "延迟范围无效");
   }
+  if (options.workerAccount && !options.batchFile) {
+    throw new AppError("BAD_ARGUMENT", "--worker-account 必须与 --batch-file 同时使用");
+  }
+  if (options.batchFile && !options.workerAccount) {
+    throw new AppError("BAD_ARGUMENT", "--batch-file 必须与 --worker-account 同时使用");
+  }
 
   return options;
 }
@@ -322,7 +343,7 @@ function printHelp(): void {
   --yes                允许创建主页、登录 Facebook 并发布（外部副作用）
   --confirm-publish    与 --yes 相同
   --check-config       仅检查配置和 PinchTab 环境
-  --facebook-check     登录 Facebook，自动补齐到 5 个主页并检查，不发布
+  --facebook-check     登录 Facebook，按 config.json 补齐主页并检查，不发布
   --headless           使用无头浏览器（首次登录不建议）
   --headed             使用有头浏览器（默认）
   --port=9877          PinchTab 管理服务端口
@@ -370,10 +391,33 @@ async function validateConfig(requireFacebookPlan: boolean): Promise<{
   accounts: AccountsFile;
   homepages: HomepageDraft[];
   published: string[];
+  automation: AutomationConfig;
 }> {
   const accounts = await readJson<AccountsFile>(ACCOUNTS_PATH);
   const homepages = await readJson<HomepageDraft[]>(HOMEPAGES_PATH);
   const publishedRaw = await readJson<unknown>(PUBLISHED_PATH);
+  const automation = await readJson<AutomationConfig>(AUTOMATION_CONFIG_PATH);
+
+  const positiveIntegerKeys: Array<keyof AutomationConfig> = [
+    "dramaSelectionCount",
+    "videosPerDrama",
+    "facebookPagesPerAccount",
+    "maxFacebookAccountProcesses",
+  ];
+  for (const key of positiveIntegerKeys) {
+    if (!Number.isInteger(automation[key]) || automation[key] < 1) {
+      throw new AppError(
+        "BAD_AUTOMATION_CONFIG",
+        `config.json 的 ${key} 必须是正整数`,
+      );
+    }
+  }
+  if (automation.dramaSelectionCount * automation.videosPerDrama > 50) {
+    throw new AppError(
+      "BAD_AUTOMATION_CONFIG",
+      "config.json 中 dramaSelectionCount × videosPerDrama 不能超过 50",
+    );
+  }
 
   if (!accounts.wangpaizhimei?.account || !accounts.wangpaizhimei.password) {
     throw new AppError("BAD_CONFIG", "accounts.json 缺少 wangpaizhimei.account/password");
@@ -419,10 +463,10 @@ async function validateConfig(requireFacebookPlan: boolean): Promise<{
       );
     }
   }
-  if (requireFacebookPlan && validHomepages.length < 5) {
+  if (requireFacebookPlan && validHomepages.length < automation.facebookPagesPerAccount) {
     throw new AppError(
       "HOMEPAGES_INSUFFICIENT",
-      "homepages.json 至少需要 5 个 name 非空的主页配置，才能随机创建 5 个主页",
+      `homepages.json 至少需要 ${automation.facebookPagesPerAccount} 个 name 非空的主页配置`,
     );
   }
   if (requireFacebookPlan) {
@@ -439,6 +483,7 @@ async function validateConfig(requireFacebookPlan: boolean): Promise<{
     accounts,
     homepages: validHomepages,
     published: publishedRaw.map(cleanText).filter(Boolean),
+    automation,
   };
 }
 
@@ -1682,6 +1727,20 @@ class ProfileManager {
       `profile ${profile.name} 浏览器未在实例 ${instanceUrl} 就绪。请检查 logs/pinchtab.log。`,
     );
   }
+
+  async stopProfile(profile: ProfileSummary): Promise<void> {
+    await this.manager.request(
+      `/profiles/${encodeURIComponent(profile.id)}/stop`,
+      {
+        body: {},
+        timeoutMs: 60_000,
+        retries: 0,
+      },
+    ).catch((error) => {
+      warn(`停止 Facebook profile ${profile.id} 失败：${(error as Error).message}`);
+    });
+    await this.forgetInstance(profile.id);
+  }
 }
 
 async function saveFacebookProfileId(
@@ -1695,6 +1754,35 @@ async function saveFacebookProfileId(
     throw new AppError("ACCOUNT_NOT_FOUND", `accounts.json 中找不到 Facebook 账号 ${username}`);
   }
   account.profileId = profileId;
+  await writeJsonAtomic(accountsPath, accounts);
+}
+
+function currentShanghaiDate(): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const value = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value || "";
+  return `${value("year")}-${value("month")}-${value("day")}`;
+}
+
+async function saveFacebookPublishedDate(
+  accountsPath: string,
+  username: string,
+  date = currentShanghaiDate(),
+): Promise<void> {
+  const accounts = await readJson<AccountsFile>(accountsPath);
+  const account = accounts.facebook.find((item) => item.username === username);
+  if (!account) {
+    throw new AppError(
+      "ACCOUNT_NOT_FOUND",
+      `accounts.json 中找不到 Facebook 账号 ${username}`,
+    );
+  }
+  account.lastPublishedDate = date;
   await writeJsonAtomic(accountsPath, accounts);
 }
 
@@ -2843,6 +2931,117 @@ async function downloadHighestPopularityCreative(
     filePath,
     detailUrl,
   };
+}
+
+async function downloadPopularityCreatives(
+  api: PinchTabApi,
+  selection: DramaSelection,
+  options: CliOptions,
+  videoCount: number,
+): Promise<DownloadedCreative[]> {
+  const filePaths = Array.from({ length: videoCount }, (_, index) =>
+    path.join(
+      VIDEOS_DIR,
+      videoCount === 1
+        ? `${safeFilename(selection.title)}.mp4`
+        : `${safeFilename(selection.title)} (${index + 1}).mp4`,
+    ),
+  );
+  const existing: DownloadedCreative[] = [];
+  for (const filePath of filePaths) {
+    if (await fileExists(filePath)) {
+      const info = await stat(filePath);
+      if (info.size > 1024) {
+        existing.push({
+          title: selection.title,
+          popularity: 0,
+          videoUrl: "",
+          filePath,
+          detailUrl: "",
+        });
+      }
+    }
+  }
+  if (existing.length === videoCount) {
+    log(
+      `复用 ${videoCount} 个已下载视频，跳过 BigSpy 搜索：${selection.title}`,
+    );
+    return existing;
+  }
+
+  if (!(await api.url()).includes("/adspy/ad-library")) {
+    throw new AppError("BIGSPY_NOT_READY", "BigSpy 尚未进入广告库页面");
+  }
+  const quotaExhausted = await applyBigSpyFilters(api, selection.title, options);
+  const cards = (await extractBigSpyCards(
+    api,
+    selection.title,
+    quotaExhausted,
+  ))
+    .sort((left, right) => right.popularity - left.popularity)
+    .filter(
+      (card, index, list) =>
+        list.findIndex((item) => item.fingerprint === card.fingerprint) === index,
+    )
+    .slice(0, videoCount);
+  if (cards.length < videoCount) {
+    throw new AppError(
+      "BIGSPY_INSUFFICIENT_CREATIVES",
+      `短剧“${selection.title}”需要 ${videoCount} 个视频，BigSpy 第一页只找到 ${cards.length} 个`,
+    );
+  }
+
+  const result: DownloadedCreative[] = [];
+  for (const [index, card] of cards.entries()) {
+    const filePath = filePaths[index];
+    if (await fileExists(filePath)) {
+      const info = await stat(filePath);
+      if (info.size > 1024) {
+        result.push({
+          title: selection.title,
+          popularity: card.popularity,
+          videoUrl: "",
+          filePath,
+          detailUrl: "",
+        });
+        continue;
+      }
+    }
+    await openBigSpyCreative(api, card, options);
+    const videoUrl = await extractBigSpyVideoUrl(api);
+    if (!videoUrl || !/^https?:\/\//i.test(videoUrl)) {
+      throw new AppError(
+        "BIGSPY_VIDEO_NOT_FOUND",
+        `短剧“${selection.title}”第 ${index + 1} 个素材没有视频 URL`,
+      );
+    }
+    const detailUrl = await api.url();
+    log(
+      `下载短剧《${selection.title}》视频 ${index + 1}/${videoCount}：${path.basename(filePath)}`,
+    );
+    await api.download(videoUrl, filePath);
+    await closeBigSpyCreativeByMask(api);
+    result.push({
+      title: selection.title,
+      popularity: card.popularity,
+      videoUrl,
+      filePath,
+      detailUrl,
+    });
+    await jitter(options);
+  }
+  return result;
+}
+
+function creativeFilePaths(title: string, videoCount: number): string[] {
+  return Array.from({ length: videoCount }, (_, index) =>
+    path.join(
+      VIDEOS_DIR,
+      videoCount === 1
+        ? `${safeFilename(title)}.mp4`
+        : `${safeFilename(title)} (${index + 1}).mp4`,
+    ),
+  );
 }
 
 function shuffledHomepageDrafts(
@@ -5494,6 +5693,7 @@ async function ensureFiveDramaFacebookPages(
   api: PinchTabApi,
   pages: FacebookPage[],
   homepages: HomepageDraft[],
+  pageTargetCount: number,
   options: CliOptions,
 ): Promise<FacebookPage[]> {
   const uniquePages = new Map<string, FacebookPage>();
@@ -5511,12 +5711,12 @@ async function ensureFiveDramaFacebookPages(
     }
   }
   const existing = [...uniquePages.values()];
-  if (existing.length >= DRAMA_PAGE_TARGET_COUNT) {
+  if (existing.length >= pageTargetCount) {
     log(`账号已有 ${existing.length} 个主页，无需补建`);
     return existing;
   }
 
-  const missingCount = DRAMA_PAGE_TARGET_COUNT - existing.length;
+  const missingCount = pageTargetCount - existing.length;
   const existingNames = new Set(existing.map((page) => normalizedTitle(page.name)));
   const drafts = shuffledHomepageDrafts(homepages, missingCount, existingNames);
   log(
@@ -5683,6 +5883,11 @@ async function publishVideoToFacebookPage(
 interface FacebookPublishingBatchItem {
   selection: DramaSelection;
   creative: DownloadedCreative;
+}
+
+interface FacebookPublishingBatchFile {
+  generatedAt: string;
+  items: FacebookPublishingBatchItem[];
 }
 
 function facebookReelDescription(selection: DramaSelection): string {
@@ -5854,19 +6059,16 @@ async function fillBulkUploadDescription(
   );
 }
 
-async function publishFacebookBatchToPage(
+async function openBusinessSuiteBulkTabForPage(
   pageApi: PinchTabApi,
   page: FacebookPage,
-  batch: FacebookPublishingBatchItem[],
-  options: CliOptions,
-): Promise<void> {
-  log(`切换到子主页并准备批量发布：${page.name}`);
+): Promise<PinchTabApi> {
+  log(`切换子主页并打开 Business Suite tab：${page.name}`);
   await openFacebookProfileMenu(pageApi);
   await selectFacebookProfileInSwitcher(pageApi, page.name);
   await pageApi.waitForNetworkIdle(20_000).catch(() => undefined);
   await sleep(5_000);
   await verifyFacebookActiveProfile(pageApi, page.name);
-
   await pageApi.navigate(page.url);
   await pageApi.waitForExpression(
     `document.readyState === 'complete' && !!document.querySelector('[role="main"]')`,
@@ -5875,10 +6077,27 @@ async function publishFacebookBatchToPage(
   );
   await useFacebookPageIfPrompted(pageApi, page.name);
   const businessUrl = await getMetaBusinessSuiteUrlForPage(pageApi, page);
-  log(`打开 Meta Business Suite 新标签页（${page.name}）`);
   const suiteApi = await pageApi.openTab(businessUrl);
+  await openBulkUploadReelsComposer(suiteApi);
+  return suiteApi;
+}
+
+async function publishFacebookBatchToPage(
+  pageApi: PinchTabApi,
+  page: FacebookPage,
+  batch: FacebookPublishingBatchItem[],
+  options: CliOptions,
+  preopenedSuiteApi?: PinchTabApi,
+): Promise<void> {
+  log(`准备批量发布：${page.name}`);
+  const suiteApi =
+    preopenedSuiteApi || await openBusinessSuiteBulkTabForPage(pageApi, page);
   try {
-    await openBulkUploadReelsComposer(suiteApi);
+    if (preopenedSuiteApi) {
+      log(`使用已打开的 Business Suite tab 并行发布：${page.name}`);
+    } else {
+      log(`Business Suite 批量上传页已就绪：${page.name}`);
+    }
     const fileSelector = await suiteApi.evaluate<string | null>(`(() => {
       ${cssPathFunction()}
       const input = [...document.querySelectorAll('input[type="file"]')]
@@ -6077,6 +6296,7 @@ async function prepareFacebookPagesForPublishing(
   profileManager: ProfileManager,
   accounts: AccountsFile,
   homepages: HomepageDraft[],
+  pageTargetCount: number,
   options: CliOptions,
 ): Promise<Map<string, FacebookPage[]>> {
   const prepared = new Map<string, FacebookPage[]>();
@@ -6162,12 +6382,13 @@ async function prepareFacebookPagesForPublishing(
       api,
       [...configured, ...discovered],
       homepages,
+      pageTargetCount,
       options,
     );
-    if (pages.length < DRAMA_PAGE_TARGET_COUNT) {
+    if (pages.length < pageTargetCount) {
       throw new AppError(
         "FACEBOOK_PAGES_INCOMPLETE",
-        `账号 ${account.username} 主页预检未完成：需要 ${DRAMA_PAGE_TARGET_COUNT} 个，实际 ${pages.length} 个`,
+        `账号 ${account.username} 主页预检未完成：需要 ${pageTargetCount} 个，实际 ${pages.length} 个`,
       );
     }
     const homepageOrder = new Map(
@@ -6195,6 +6416,8 @@ async function runFacebookPublishing(
   preparedPagesByAccount: Map<string, FacebookPage[]>,
   batch: FacebookPublishingBatchItem[],
   options: CliOptions,
+  accountFilter?: string,
+  appendPublished = true,
 ): Promise<void> {
   if (!options.confirmPublish) {
     throw new AppError(
@@ -6211,7 +6434,17 @@ async function runFacebookPublishing(
   let completed = true;
   const failures: Array<Record<string, unknown>> = [];
 
-  for (const [accountIndex, account] of accounts.facebook.entries()) {
+  const selectedAccounts = accountFilter
+    ? accounts.facebook.filter((account) => account.username === accountFilter)
+    : accounts.facebook;
+  if (selectedAccounts.length === 0) {
+    throw new AppError(
+      "FACEBOOK_WORKER_ACCOUNT_NOT_FOUND",
+      `accounts.json 中找不到 Facebook 账号 ${accountFilter}`,
+    );
+  }
+
+  for (const [accountIndex, account] of selectedAccounts.entries()) {
     let api: PinchTabApi | undefined;
     try {
       const profileName =
@@ -6239,7 +6472,7 @@ async function runFacebookPublishing(
       if (!pages?.length) {
         throw new AppError(
           "FACEBOOK_PAGES_NOT_PREPARED",
-          `账号 ${account.username} 尚未完成 5 个子主页预检`,
+          `账号 ${account.username} 尚未完成主页预检`,
         );
       }
 
@@ -6249,32 +6482,101 @@ async function runFacebookPublishing(
         retries: 0,
       }).catch(() => undefined);
       const pageApi = currentTab?.tabId ? api.withTab(currentTab.tabId) : api;
-      for (const page of pages) {
-        const pending = batch.filter(
-          (item) => !state.published[publishKey(item.selection.title, account.username, page.id)],
+      const pendingPages = pages
+        .map((page) => ({
+          page,
+          pending: batch.filter(
+            (item) => !state.published[publishKey(item.selection.title, account.username, page.id)],
+          ),
+        }))
+        .filter((entry) => entry.pending.length > 0);
+      if (pendingPages.length === 0) {
+        log(`账号 ${account.username} 的全部主页均已完成`);
+        continue;
+      }
+
+      const first = pendingPages[0];
+      try {
+        await publishFacebookBatchToPage(
+          pageApi,
+          first.page,
+          first.pending,
+          options,
         );
-        if (pending.length === 0) {
-          log(`跳过已完成主页：${page.name}`);
-          continue;
+        for (const item of first.pending) {
+          state.published[publishKey(item.selection.title, account.username, first.page.id)] = {
+            publishedAt: new Date().toISOString(),
+            title: item.selection.title,
+          };
         }
-        try {
-          await publishFacebookBatchToPage(pageApi, page, pending, options);
-          for (const item of pending) {
-            state.published[publishKey(item.selection.title, account.username, page.id)] = {
-              publishedAt: new Date().toISOString(),
-              title: item.selection.title,
-            };
+        await writeJsonAtomic(PUBLISH_STATE_PATH, state);
+        log(`第一个子主页发布成功：${first.page.name}`);
+      } catch (error) {
+        completed = false;
+        failures.push({
+          account: account.username,
+          page: first.page.name,
+          error: (error as Error).message,
+        });
+        warn(`第一个子主页发布失败 ${first.page.name}：${(error as Error).message}`);
+        throw error;
+      }
+
+      const remaining = pendingPages.slice(1);
+      if (remaining.length > 0) {
+        log(`同步打开其余 ${remaining.length} 个子主页标签页`);
+        const opened: Array<{
+          page: FacebookPage;
+          pending: FacebookPublishingBatchItem[];
+          suiteApi: PinchTabApi;
+        }> = [];
+        for (const entry of remaining) {
+          const suiteApi = await openBusinessSuiteBulkTabForPage(
+            pageApi,
+            entry.page,
+          );
+          opened.push({ ...entry, suiteApi });
+        }
+        log(`其余 ${opened.length} 个子主页开始并行发布`);
+        const results = await Promise.allSettled(
+          opened.map((entry) =>
+            publishFacebookBatchToPage(
+              pageApi,
+              entry.page,
+              entry.pending,
+              options,
+              entry.suiteApi,
+            ),
+          ),
+        );
+        const remainingFailures: Array<Record<string, unknown>> = [];
+        for (const [index, result] of results.entries()) {
+          const entry = opened[index];
+          if (result.status === "fulfilled") {
+            for (const item of entry.pending) {
+              state.published[publishKey(item.selection.title, account.username, entry.page.id)] = {
+                publishedAt: new Date().toISOString(),
+                title: item.selection.title,
+              };
+            }
+          } else {
+            remainingFailures.push({
+              account: account.username,
+              page: entry.page.name,
+              error: (result.reason as Error).message,
+            });
+            warn(`并行主页发布失败 ${entry.page.name}：${(result.reason as Error).message}`);
           }
-          await writeJsonAtomic(PUBLISH_STATE_PATH, state);
-        } catch (error) {
+        }
+        await writeJsonAtomic(PUBLISH_STATE_PATH, state);
+        if (remainingFailures.length > 0) {
           completed = false;
-          failures.push({
-            account: account.username,
-            page: page.name,
-            error: (error as Error).message,
-          });
-          warn(`主页发布失败 ${page.name}：${(error as Error).message}`);
-          throw error;
+          failures.push(...remainingFailures);
+          throw new AppError(
+            "FACEBOOK_PARALLEL_PAGES_INCOMPLETE",
+            `账号 ${account.username} 有 ${remainingFailures.length} 个子主页并行发布失败`,
+            remainingFailures,
+          );
         }
       }
     } catch (error) {
@@ -6301,14 +6603,170 @@ async function runFacebookPublishing(
     );
   }
 
-  for (const item of batch) {
-    await appendPublishedTitle(item.selection.title);
+  if (appendPublished) {
+    for (const item of batch) {
+      await appendPublishedTitle(item.selection.title);
+    }
+    log(
+      `全部主页批量发布完成，已写入 published.json：${batch
+        .map((item) => item.selection.title)
+        .join(" / ")}`,
+    );
   }
-  log(
-    `全部主页批量发布完成，已写入 published.json：${batch
-      .map((item) => item.selection.title)
-      .join(" / ")}`,
+}
+
+async function runFacebookAccountWorker(options: CliOptions): Promise<void> {
+  if (!options.workerAccount || !options.batchFile) {
+    throw new AppError(
+      "FACEBOOK_WORKER_ARGUMENT_MISSING",
+      "Facebook 账号子进程缺少 worker-account 或 batch-file",
+    );
+  }
+  const config = await validateConfig(true);
+  const account = config.accounts.facebook.find(
+    (item) => item.username === options.workerAccount,
   );
+  if (!account) {
+    throw new AppError(
+      "FACEBOOK_WORKER_ACCOUNT_NOT_FOUND",
+      `accounts.json 中找不到 Facebook 账号 ${options.workerAccount}`,
+    );
+  }
+  const batchFile = await readJson<FacebookPublishingBatchFile>(options.batchFile);
+  if (!Array.isArray(batchFile.items) || batchFile.items.length === 0) {
+    throw new AppError("FACEBOOK_WORKER_BATCH_EMPTY", "账号子进程收到空素材批次");
+  }
+
+  const runtime = new PinchTabRuntime(options);
+  let manager: PinchTabApi | undefined;
+  let profile: ProfileSummary | undefined;
+  let succeeded = false;
+  try {
+    manager = await runtime.start();
+    const profileManager = new ProfileManager(manager, runtime.token, options);
+    const profileName =
+      `facebook-${account.username}`.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60);
+    profile = await profileManager.ensureProfile(
+      profileName,
+      `Facebook automation for ${account.username}`,
+      account.profileId,
+    );
+    if (account.profileId !== profile.id) {
+      await saveFacebookProfileId(ACCOUNTS_PATH, account.username, profile.id);
+    }
+    const singleAccounts: AccountsFile = {
+      ...config.accounts,
+      facebook: [account],
+    };
+    const prepared = await prepareFacebookPagesForPublishing(
+      profileManager,
+      singleAccounts,
+      config.homepages,
+      config.automation.facebookPagesPerAccount,
+      options,
+    );
+    await runFacebookPublishing(
+      runtime,
+      manager,
+      profileManager,
+      singleAccounts,
+      config.homepages,
+      prepared,
+      batchFile.items,
+      options,
+      account.username,
+      false,
+    );
+    succeeded = true;
+    log(`Facebook 账号子进程发布完成：${account.username}`);
+  } finally {
+    if (profile && manager && succeeded) {
+      await new ProfileManager(manager, runtime.token, options).stopProfile(profile);
+      log(`已关闭 Facebook profile 和浏览器：${account.username}`);
+    }
+    await runtime.stop();
+  }
+}
+
+async function runAccountWorkers(
+  usernames: string[],
+  concurrency: number,
+  batchFile: string,
+  workerStateDir: string,
+  options: CliOptions,
+  onAccountSuccess?: (username: string) => Promise<void>,
+): Promise<Array<{ username: string; code: number | null; error?: string }>> {
+  const results: Array<{ username: string; code: number | null; error?: string }> = [];
+  let nextIndex = 0;
+  let accountWriteQueue = Promise.resolve();
+  const workers = Array.from(
+    { length: Math.min(concurrency, usernames.length) },
+    async () => {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= usernames.length) return;
+        const username = usernames[index];
+        const workerStatePath = path.join(
+          workerStateDir,
+          `${safeFilename(username)}.json`,
+        );
+        await unlink(workerStatePath).catch(() => undefined);
+        const result = await new Promise<{
+          username: string;
+          code: number | null;
+          error?: string;
+        }>((resolve) => {
+          const args = [
+            "--experimental-strip-types",
+            path.join(SCRIPT_DIR, "index.ts"),
+            "--yes",
+            `--worker-account=${username}`,
+            `--batch-file=${batchFile}`,
+          ];
+          if (!options.headed) args.push("--headless");
+          const child = spawn(process.execPath, args, {
+            cwd: SCRIPT_DIR,
+            windowsHide: true,
+            stdio: "inherit",
+            env: {
+              ...process.env,
+              PINCHTAB_PUBLISH_STATE_PATH: workerStatePath,
+            },
+          });
+          child.once("error", (error) =>
+            resolve({ username, code: null, error: error.message }),
+          );
+          child.once("exit", (code) => resolve({ username, code }));
+        });
+        if (result.code === 0 && onAccountSuccess) {
+          const update = accountWriteQueue.then(() => onAccountSuccess(username));
+          accountWriteQueue = update.catch(() => undefined);
+          try {
+            await update;
+          } catch (error) {
+            result.code = null;
+            result.error = `发布成功但更新 accounts.json 日期失败：${(error as Error).message}`;
+          }
+        }
+        results.push(result);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return results;
+}
+
+async function mergeWorkerPublishStates(workerStateDir: string): Promise<void> {
+  const target = await loadPublishState();
+  if (!(await fileExists(workerStateDir))) return;
+  const files = await readdir(workerStateDir);
+  for (const file of files.filter((name) => name.endsWith(".json"))) {
+    const state = await readJson<PublishStateFile>(
+      path.join(workerStateDir, file),
+    ).catch(() => ({ published: {} }));
+    Object.assign(target.published, state.published);
+  }
+  await writeJsonAtomic(PUBLISH_STATE_PATH, target);
 }
 
 async function main(): Promise<void> {
@@ -6324,10 +6782,18 @@ async function main(): Promise<void> {
     log(`Windows 账号：${config.accounts.facebook.length} 个`);
     log(`可用主页配置：${config.homepages.length} 个`);
     log(`已发布短剧：${config.published.length} 条`);
+    log(
+      `运行配置：短剧 ${config.automation.dramaSelectionCount} 部，每部视频 ${config.automation.videosPerDrama} 个，每账号主页 ${config.automation.facebookPagesPerAccount} 个，账号子进程并发 ${config.automation.maxFacebookAccountProcesses}`,
+    );
     const binary = await resolvePinchTabBinary();
     const chrome = discoverChromeBinary();
     log(`PinchTab：${binary}`);
     log(`Chrome：${chrome}`);
+    return;
+  }
+
+  if (options.workerAccount) {
+    await runFacebookAccountWorker(options);
     return;
   }
 
@@ -6376,81 +6842,93 @@ async function main(): Promise<void> {
           wangTab,
           config.published,
           options,
-          DRAMA_DOWNLOAD_COUNT,
+          config.automation.dramaSelectionCount,
         );
       } finally {
         await wangTab.close();
       }
     }
 
-    const creativeByTitle = new Map<string, DownloadedCreative>();
+    const creativeByTitle = new Map<string, DownloadedCreative[]>();
     const pendingSelections: DramaSelection[] = [];
     for (const selection of selections) {
-      const existingPath = path.join(VIDEOS_DIR, `${safeFilename(selection.title)}.mp4`);
-      if (await fileExists(existingPath)) {
-        const info = await stat(existingPath);
-        if (info.size > 1024) {
-          log(`复用已下载视频，跳过 BigSpy 搜索：${path.basename(existingPath)}`);
-          creativeByTitle.set(normalizedTitle(selection.title), {
-            title: selection.title,
-            popularity: 0,
-            videoUrl: "",
-            filePath: existingPath,
-          });
-          continue;
+      const expectedPaths = creativeFilePaths(
+        selection.title,
+        config.automation.videosPerDrama,
+      );
+      const available: DownloadedCreative[] = [];
+      for (const filePath of expectedPaths) {
+        if (await fileExists(filePath)) {
+          const info = await stat(filePath);
+          if (info.size > 1024) {
+            available.push({
+              title: selection.title,
+              popularity: 0,
+              videoUrl: "",
+              filePath,
+              detailUrl: "",
+            });
+          }
         }
+      }
+      if (available.length === config.automation.videosPerDrama) {
+        log(
+          `复用短剧《${selection.title}》的 ${available.length} 个已下载视频`,
+        );
+        creativeByTitle.set(normalizedTitle(selection.title), available);
+        continue;
       }
       pendingSelections.push(selection);
     }
 
     if (pendingSelections.length > 0) {
-      log("新开一个 BigSpy 标签页处理全部待下载视频");
+      log("新开一个 BigSpy 标签页处理全部待下载短剧");
       const bigSpyTab = await serviceApi.openTab(BIGSPY_AD_LIBRARY_URL);
       try {
         await ensureBigSpyLogin(bigSpyTab, config.accounts.bigspy, options);
         for (const [index, selection] of pendingSelections.entries()) {
           log(
-            `BigSpy 同一标签页下载（${index + 1}/${pendingSelections.length}）：${selection.title}`,
+            `BigSpy 同一标签页下载短剧（${index + 1}/${pendingSelections.length}）：${selection.title}，每部 ${config.automation.videosPerDrama} 个视频`,
           );
-          const creative = await downloadHighestPopularityCreative(
+          const downloaded = await downloadPopularityCreatives(
             bigSpyTab,
             selection,
             options,
+            config.automation.videosPerDrama,
           );
-          creativeByTitle.set(normalizedTitle(selection.title), creative);
+          creativeByTitle.set(normalizedTitle(selection.title), downloaded);
         }
       } finally {
         await bigSpyTab.close();
       }
     }
 
-    const creatives = selections.map((selection) => {
-      const creative = creativeByTitle.get(normalizedTitle(selection.title));
-      if (!creative) {
+    const batch: FacebookPublishingBatchItem[] = [];
+    for (const selection of selections) {
+      const downloaded = creativeByTitle.get(normalizedTitle(selection.title));
+      if (!downloaded || downloaded.length !== config.automation.videosPerDrama) {
         throw new AppError(
-          "CREATIVE_MISSING",
-          `短剧“${selection.title}”没有成功生成下载文件`,
+          "SOURCE_TASKS_INCOMPLETE",
+          `短剧“${selection.title}”需要 ${config.automation.videosPerDrama} 个视频，实际得到 ${downloaded?.length || 0} 个`,
         );
       }
-      return creative;
-    });
-
-    if (creatives.length !== selections.length) {
-      throw new AppError(
-        "SOURCE_TASKS_INCOMPLETE",
-        `王牌智媒/BigSpy 任务未完成：需要 ${selections.length} 个视频，实际得到 ${creatives.length} 个`,
-      );
+      for (const creative of downloaded) {
+        batch.push({ selection, creative });
+      }
     }
-    log("王牌智媒 / BigSpy 任务全部完成");
-    for (const [index, creative] of creatives.entries()) {
+
+    log(
+      `王牌智媒 / BigSpy 任务全部完成：${selections.length} 部短剧，共 ${batch.length} 个视频`,
+    );
+    for (const [index, item] of batch.entries()) {
       log(
-        `素材 ${index + 1}：${creative.title} | 人气 ${creative.popularity} | ${creative.filePath}`,
+        `素材 ${index + 1}：${item.selection.title} | 人气 ${item.creative.popularity} | ${item.creative.filePath}`,
       );
     }
 
     const needsFacebookPlan =
       config.accounts.facebook.some((account) => !account.profileId) ||
-      config.homepages.length < 5;
+      config.homepages.length < config.automation.facebookPagesPerAccount;
     if (needsFacebookPlan && !options.prepareOnly) {
       // Config was already validated; this branch documents the safety gate.
       log("Facebook 主页配置可用");
@@ -6482,6 +6960,7 @@ async function main(): Promise<void> {
           api,
           discoveredPages,
           config.homepages,
+          config.automation.facebookPagesPerAccount,
           options,
         );
         log(`Facebook 检查完成：profile=${profile.id}，已发现主页 ${pages.length} 个`);
@@ -6490,29 +6969,41 @@ async function main(): Promise<void> {
       return;
     }
 
-    log("开始 Facebook 子主页预检：先确保每个账号完整拥有 5 个子主页");
-    const preparedPagesByAccount = await prepareFacebookPagesForPublishing(
-      profileManager,
-      config.accounts,
-      config.homepages,
+    const batchFile = path.join(RUNTIME_DIR, "publish-batch.json");
+    const workerStateDir = path.join(RUNTIME_DIR, "worker-publish-state");
+    await mkdir(workerStateDir, { recursive: true });
+    await writeJsonAtomic(batchFile, {
+      generatedAt: new Date().toISOString(),
+      items: batch,
+    } satisfies FacebookPublishingBatchFile);
+
+    const workers = await runAccountWorkers(
+      config.accounts.facebook.map((account) => account.username),
+      config.automation.maxFacebookAccountProcesses,
+      batchFile,
+      workerStateDir,
       options,
+      async (username) => {
+        const date = currentShanghaiDate();
+        await saveFacebookPublishedDate(ACCOUNTS_PATH, username, date);
+        log(
+          `Facebook 账号发布成功，accounts.json lastPublishedDate 已更新：${username} -> ${date}`,
+        );
+      },
     );
-    log(
-      `全部 Facebook 账号的 5 个子主页已创建完成，开始按子主页批量发布 ${creatives.length} 条 Reel`,
-    );
-    await runFacebookPublishing(
-      runtime,
-      manager,
-      profileManager,
-      config.accounts,
-      config.homepages,
-      preparedPagesByAccount,
-      selections.map((selection, index) => ({
-        selection,
-        creative: creatives[index],
-      })),
-      options,
-    );
+    await mergeWorkerPublishStates(workerStateDir);
+    const failedWorkers = workers.filter((item) => item.code !== 0);
+    if (failedWorkers.length > 0) {
+      throw new AppError(
+        "FACEBOOK_ACCOUNT_WORKERS_FAILED",
+        "至少一个 Facebook 账号子进程发布失败，未写入 published.json",
+        failedWorkers,
+      );
+    }
+    for (const item of batch) {
+      await appendPublishedTitle(item.selection.title);
+    }
+    log(`全部 Facebook 账号子进程发布完成：${workers.length} 个账号`);
   } finally {
     await runtime.stop();
   }
