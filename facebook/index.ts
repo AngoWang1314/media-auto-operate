@@ -168,6 +168,8 @@ interface CliOptions {
   help: boolean;
   checkConfig: boolean;
   facebookCheck: boolean;
+  facebookCheckAccount?: string;
+  facebookProbeAccount?: string;
   prepareOnly: boolean;
   confirmPublish: boolean;
   headed: boolean;
@@ -267,6 +269,15 @@ function parseArgs(argv: string[]): CliOptions {
     if (arg === "--help" || arg === "-h") options.help = true;
     else if (arg === "--check-config") options.checkConfig = true;
     else if (arg === "--facebook-check") options.facebookCheck = true;
+    else if (arg.startsWith("--facebook-probe-uploader-account=")) {
+      options.facebookProbeAccount = cleanText(
+        arg.slice("--facebook-probe-uploader-account=".length),
+      );
+    }
+    else if (arg.startsWith("--facebook-check-account=")) {
+      options.facebookCheck = true;
+      options.facebookCheckAccount = cleanText(arg.slice("--facebook-check-account=".length));
+    }
     else if (arg === "--prepare-only") options.prepareOnly = true;
     else if (arg === "--yes" || arg === "--confirm-publish") {
       options.confirmPublish = true;
@@ -324,6 +335,15 @@ function parseArgs(argv: string[]): CliOptions {
   if (options.batchFile && !options.workerAccount) {
     throw new AppError("BAD_ARGUMENT", "--batch-file 必须与 --worker-account 同时使用");
   }
+  if (options.facebookCheckAccount !== undefined && !options.facebookCheckAccount) {
+    throw new AppError("BAD_ARGUMENT", "--facebook-check-account 必须指定账号");
+  }
+  if (options.facebookProbeAccount !== undefined && !options.facebookProbeAccount) {
+    throw new AppError(
+      "BAD_ARGUMENT",
+      "--facebook-probe-uploader-account 必须指定账号",
+    );
+  }
 
   return options;
 }
@@ -344,6 +364,10 @@ function printHelp(): void {
   --confirm-publish    与 --yes 相同
   --check-config       仅检查配置和 PinchTab 环境
   --facebook-check     登录 Facebook，按 config.json 补齐主页并检查，不发布
+  --facebook-check-account=<账号>
+                       只登录并检查指定 Facebook 账号，不发布
+  --facebook-probe-uploader-account=<账号>
+                       逐个主页探测 Bulk upload 编辑器，不选择文件、不发布
   --headless           使用无头浏览器（首次登录不建议）
   --headed             使用有头浏览器（默认）
   --port=9877          PinchTab 管理服务端口
@@ -2309,7 +2333,11 @@ async function selectUnpublishedDramas(
 
   await ensureWangLogin(api, (await readJson<AccountsFile>(ACCOUNTS_PATH)).wangpaizhimei, options);
   await clickEnglishFilter(api);
-  await sleep(1500);
+  await api.waitForExpression(
+    `document.querySelectorAll('.lv8cf8m > .lswqcl8').length > 0`,
+    10_000,
+    "王牌智媒英语短剧卡片",
+  );
 
   for (let page = 1; page <= options.maxDramaPages && selected.length < count; page++) {
     let cards: Awaited<ReturnType<typeof extractDramaCards>> = [];
@@ -2322,8 +2350,6 @@ async function selectUnpublishedDramas(
     if (cards.length === 0) {
       throw new AppError("DRAMA_CARDS_EMPTY", "英语类别没有找到短剧卡片");
     }
-    await sleep(700);
-
     for (const card of cards) {
       if (selected.length >= count) break;
       const titleKey = normalizedTitle(card.title);
@@ -3835,7 +3861,24 @@ async function openFacebookSeeAllProfiles(api: PinchTabApi): Promise<void> {
     // The menu can expose accessibility text while the visual list is still
     // rendering as skeletons. Give React and the account query time to finish.
     await api.waitForNetworkIdle(10000);
-    await sleep(5000);
+    await api.waitForExpression(
+      `(() => {
+        const visible = (el) => {
+          const rect = el.getBoundingClientRect();
+          const style = getComputedStyle(el);
+          return rect.width > 1 && rect.height > 1 &&
+            style.display !== 'none' && style.visibility !== 'hidden';
+        };
+        return [...document.querySelectorAll('button, [role="button"]')].some(
+          (el) => visible(el) &&
+            /^(See all profiles|Voir tous les profils|查看所有个人主页)$/i.test(
+              (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim()
+            )
+        );
+      })()`,
+      10_000,
+      "Facebook See all profiles 可点击",
+    ).catch(() => undefined);
     const seeAllNode = (await api.interactiveNodes()).find(
       (node) =>
         node.role === "button" &&
@@ -4032,19 +4075,16 @@ async function openFacebookProfileMenu(
       await api.action({ kind: "press", key: "Escape" }).catch(() => undefined);
       await sleep(500);
     }
-    const firstClickAt = Date.now();
     await api.clickCenter(accountSelector).catch(() => undefined);
-    let firstClickOpened = false;
-    while (Date.now() - firstClickAt < 5_000) {
-      await sleep(500);
-      if (await menuVisible()) firstClickOpened = true;
-    }
-    if (firstClickOpened && (await menuVisible())) {
-      log("头像菜单第一次点击后已正常展开");
-      return;
+    for (let firstPoll = 0; firstPoll < 24; firstPoll++) {
+      await sleep(250);
+      if (await menuVisible()) {
+        log("头像菜单第一次点击后已正常展开");
+        return;
+      }
     }
 
-    log("头像菜单第一次点击未展开，5 秒后执行第二次点击");
+    log("头像菜单第一次点击未展开，立即执行第二次点击");
     const secondClicked = await api.evaluate<boolean>(`(() => {
       const el = document.querySelector('[aria-label="Account, your profile"]');
       if (!el) return false;
@@ -4080,6 +4120,39 @@ async function selectFacebookProfileInSwitcher(
   api: PinchTabApi,
   targetName: string,
 ): Promise<void> {
+  const directSwitchPoint = await api.evaluate<{ x: number; y: number } | null>(`(() => {
+    const clean = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+    const visible = (el) => {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return rect.width > 1 && rect.height > 1 &&
+        style.display !== 'none' && style.visibility !== 'hidden';
+    };
+    const wanted = clean(${JSON.stringify(targetName)}).toLocaleLowerCase();
+    const button = [...document.querySelectorAll('button, [role="button"]')].find((el) => {
+      if (!visible(el)) return false;
+      const name = clean(el.innerText || el.getAttribute('aria-label'));
+      return /^Switch to /i.test(name) &&
+        name.replace(/^Switch to\\s+/i, '').toLocaleLowerCase() === wanted;
+    });
+    if (!button) return null;
+    const rect = button.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  if (directSwitchPoint) {
+    log(`头像菜单直接切换到目标身份：${targetName}`);
+    for (const action of [
+      { kind: "mouse-move", x: directSwitchPoint.x, y: directSwitchPoint.y },
+      { kind: "mouse-down", button: "left" },
+      { kind: "mouse-up", button: "left" },
+    ]) {
+      await api.action(action);
+      await sleep(180);
+    }
+    await api.waitForNetworkIdle(20_000).catch(() => undefined);
+    return;
+  }
+
   const seeAllPoint = await api.evaluate<{ x: number; y: number } | null>(`(() => {
     const visible = (el) => {
       const rect = el.getBoundingClientRect();
@@ -4247,23 +4320,9 @@ async function switchFacebookToPersonalProfile(
     log(`切换到个人账号以创建 Page：${personalSwitch.name}（${attempt}/3）`);
     await selectFacebookProfileInSwitcher(api, personalName);
     await api.waitForNetworkIdle(20_000).catch(() => undefined);
-    await sleep(8_000);
-
-    await openFacebookProfileMenu(api);
-    const switchesAfter = (await api.interactiveNodes()).filter(
-      (node) => node.role === "button" && /^Switch to /i.test(cleanText(node.name)),
-    );
-    const stillNeedsSwitch = switchesAfter.some(
-      (node) =>
-        normalizedTitle(cleanText(node.name).replace(/^Switch to\s+/i, "")) ===
-        normalizedTitle(personalName),
-    );
-    await api.action({ kind: "press", key: "Escape" }).catch(() => undefined);
-    if (!stillNeedsSwitch) {
-      log(`已确认切换到个人账号：${personalName}`);
-      return;
-    }
-    warn(`个人账号切换尚未生效，重新尝试（${attempt}/3）`);
+    await verifyFacebookActiveProfile(api, personalName);
+    log(`已确认个人账号：${personalName}`);
+    return;
   }
   throw new AppError(
     "FACEBOOK_PERSONAL_PROFILE_SWITCH_FAILED",
@@ -4275,23 +4334,31 @@ async function verifyFacebookActiveProfile(
   api: PinchTabApi,
   targetName: string,
 ): Promise<void> {
-  await openFacebookProfileMenu(api);
-  const switches = (await api.interactiveNodes()).filter(
-    (node) => node.role === "button" && /^Switch to /i.test(cleanText(node.name)),
-  );
-  const targetStillOffered = switches.some(
-    (node) =>
-      normalizedTitle(cleanText(node.name).replace(/^Switch to\s+/i, "")) ===
-      normalizedTitle(targetName),
-  );
-  await api.action({ kind: "press", key: "Escape" }).catch(() => undefined);
-  if (targetStillOffered) {
-    throw new AppError(
-      "FACEBOOK_PROFILE_SWITCH_NOT_CONFIRMED",
-      `未能确认切换到子主页 ${targetName}，已停止后续发布操作`,
+  const deadline = Date.now() + 30_000;
+  let attempts = 0;
+  while (Date.now() < deadline) {
+    attempts++;
+    await openFacebookProfileMenu(api);
+    const switches = (await api.interactiveNodes()).filter(
+      (node) => node.role === "button" && /^Switch to /i.test(cleanText(node.name)),
     );
+    const targetStillOffered = switches.some(
+      (node) =>
+        normalizedTitle(cleanText(node.name).replace(/^Switch to\s+/i, "")) ===
+        normalizedTitle(targetName),
+    );
+    await api.action({ kind: "press", key: "Escape" }).catch(() => undefined);
+    if (!targetStillOffered) {
+      log(`已确认当前 Facebook 身份：${targetName}`);
+      return;
+    }
+    await sleep(500);
   }
-  log(`已确认当前 Facebook 身份：${targetName}`);
+  throw new AppError(
+    "FACEBOOK_PROFILE_SWITCH_NOT_CONFIRMED",
+    `未能确认切换到子主页 ${targetName}，已停止后续发布操作`,
+    { attempts },
+  );
 }
 
 async function useFacebookPageIfPrompted(
@@ -4535,7 +4602,6 @@ async function switchFacebookPageThroughCreatePost(
   await openFacebookProfileMenu(api);
   await selectFacebookProfileInSwitcher(api, page.name);
   await api.waitForNetworkIdle(20_000).catch(() => undefined);
-  await sleep(6_000);
   await verifyFacebookActiveProfile(api, page.name);
   await api.navigate(page.url);
   await api.waitForExpression(
@@ -5994,6 +6060,59 @@ async function openBulkUploadReelsComposer(api: PinchTabApi): Promise<void> {
   );
 }
 
+async function completeBulkUploadPublication(
+  api: PinchTabApi,
+  page: FacebookPage,
+): Promise<void> {
+  await api.waitForExpression(
+    `!location.href.includes('bulk_upload_composer') ||
+     [...document.querySelectorAll('button, [role="button"]')].some((el) => {
+       const text = (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+       const rect = el.getBoundingClientRect();
+       return /^(Done|Terminé|完成)$/i.test(text) &&
+         rect.width > 2 && rect.height > 2 &&
+         !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+     })`,
+    300_000,
+    `Bulk upload reels 发布完成弹窗（${page.name}）`,
+  );
+  const doneSelector = await api.evaluate<string | null>(`(() => {
+    ${cssPathFunction()}
+    const visible = (el) => {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return rect.width > 2 && rect.height > 2 &&
+        style.display !== 'none' && style.visibility !== 'hidden';
+    };
+    const clean = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+    const button = [...document.querySelectorAll('button, [role="button"]')].find(
+      (el) => visible(el) &&
+        /^(Done|Terminé|完成)$/i.test(clean(el.innerText || el.getAttribute('aria-label'))) &&
+        !el.disabled && el.getAttribute('aria-disabled') !== 'true',
+    );
+    return button ? cssPath(button) : null;
+  })()`);
+  if (!doneSelector) {
+    if (!(await api.url()).includes("bulk_upload_composer")) return;
+    throw new AppError(
+      "META_BUSINESS_BULK_DONE_NOT_FOUND",
+      `Bulk upload reels 发布完成弹窗找不到 Done：${page.name}`,
+    );
+  }
+  log(`点击 Bulk upload reels 发布完成弹窗 Done：${page.name}`);
+  await api.action({ kind: "click", selector: doneSelector, mode: "dom" });
+  await api.waitForExpression(
+    `!location.href.includes('bulk_upload_composer') ||
+     ![...document.querySelectorAll('button, [role="button"]')].some((el) =>
+       /^(Done|Terminé|完成)$/i.test(
+         (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim()
+       )
+     )`,
+    120_000,
+    `Bulk upload reels Done 已关闭（${page.name}）`,
+  );
+}
+
 async function fillBulkUploadDescription(
   api: PinchTabApi,
   index: number,
@@ -6033,22 +6152,24 @@ async function fillBulkUploadDescription(
       selector: state.selector,
       text: description,
     });
-    await sleep(1_500);
-    const actual = await api.evaluate<string | null>(`(() => {
-      const visible = (el) => {
-        const rect = el.getBoundingClientRect();
-        const style = getComputedStyle(el);
-        return rect.width > 1 && rect.height > 1 &&
-          style.display !== 'none' && style.visibility !== 'hidden';
-      };
-      const editors = [...document.querySelectorAll(
-        '[contenteditable="true"][role="textbox"], textarea[aria-label*="Write into the dialogue box"]'
-      )].filter(visible);
-      const editor = editors[${index}];
-      return editor ? String(editor.innerText || editor.value || '') : null;
-    })()`).catch(() => null);
-    if (actual && normalizedTitle(actual).includes(normalizedTitle(description))) {
-      return;
+    for (let poll = 0; poll < 20; poll++) {
+      await sleep(200);
+      const actual = await api.evaluate<string | null>(`(() => {
+        const visible = (el) => {
+          const rect = el.getBoundingClientRect();
+          const style = getComputedStyle(el);
+          return rect.width > 1 && rect.height > 1 &&
+            style.display !== 'none' && style.visibility !== 'hidden';
+        };
+        const editors = [...document.querySelectorAll(
+          '[contenteditable="true"][role="textbox"], textarea[aria-label*="Write into the dialogue box"]'
+        )].filter(visible);
+        const editor = editors[${index}];
+        return editor ? String(editor.innerText || editor.value || '') : null;
+      })()`).catch(() => null);
+      if (actual && normalizedTitle(actual).includes(normalizedTitle(description))) {
+        return;
+      }
     }
     warn(`Bulk upload 第 ${index + 1} 条描述写入后丢失，重新填写（${attempt}/4）`);
     await sleep(1_000);
@@ -6067,7 +6188,6 @@ async function openBusinessSuiteBulkTabForPage(
   await openFacebookProfileMenu(pageApi);
   await selectFacebookProfileInSwitcher(pageApi, page.name);
   await pageApi.waitForNetworkIdle(20_000).catch(() => undefined);
-  await sleep(5_000);
   await verifyFacebookActiveProfile(pageApi, page.name);
   await pageApi.navigate(page.url);
   await pageApi.waitForExpression(
@@ -6078,8 +6198,13 @@ async function openBusinessSuiteBulkTabForPage(
   await useFacebookPageIfPrompted(pageApi, page.name);
   const businessUrl = await getMetaBusinessSuiteUrlForPage(pageApi, page);
   const suiteApi = await pageApi.openTab(businessUrl);
-  await openBulkUploadReelsComposer(suiteApi);
-  return suiteApi;
+  try {
+    await openBulkUploadReelsComposer(suiteApi);
+    return suiteApi;
+  } catch (error) {
+    await suiteApi.close().catch(() => undefined);
+    throw error;
+  }
 }
 
 async function publishFacebookBatchToPage(
@@ -6087,17 +6212,11 @@ async function publishFacebookBatchToPage(
   page: FacebookPage,
   batch: FacebookPublishingBatchItem[],
   options: CliOptions,
-  preopenedSuiteApi?: PinchTabApi,
 ): Promise<void> {
   log(`准备批量发布：${page.name}`);
-  const suiteApi =
-    preopenedSuiteApi || await openBusinessSuiteBulkTabForPage(pageApi, page);
+  const suiteApi = await openBusinessSuiteBulkTabForPage(pageApi, page);
   try {
-    if (preopenedSuiteApi) {
-      log(`使用已打开的 Business Suite tab 并行发布：${page.name}`);
-    } else {
-      log(`Business Suite 批量上传页已就绪：${page.name}`);
-    }
+    log(`Business Suite 批量上传页已就绪：${page.name}`);
     const fileSelector = await suiteApi.evaluate<string | null>(`(() => {
       ${cssPathFunction()}
       const input = [...document.querySelectorAll('input[type="file"]')]
@@ -6126,7 +6245,6 @@ async function publishFacebookBatchToPage(
       900_000,
       `Bulk upload reels 加载 ${batch.length} 个视频`,
     );
-    await sleep(3_000);
 
     log(`等待全部视频上传完成且版权检查通过后再填写描述：${page.name}`);
     const copyrightDeadline = Date.now() + 600_000;
@@ -6192,7 +6310,25 @@ async function publishFacebookBatchToPage(
       log(`Bulk upload 描述已确认 ${index + 1}/${batch.length}：${page.name}`);
       await jitter(options, 0.8);
     }
-    await sleep(4_000);
+    await suiteApi.waitForExpression(
+      `(() => {
+        const expected = ${JSON.stringify(
+          batch.map((item) => normalizedTitle(facebookReelDescription(item.selection))),
+        )};
+        const normalize = (value) =>
+          String(value || '').normalize('NFKC').toLocaleLowerCase('en-US').replace(/\\s+/g, ' ').trim();
+        const editors = [...document.querySelectorAll(
+          '[contenteditable="true"][role="textbox"], textarea[aria-label*="Write into the dialogue box"]'
+        )].filter((el) => {
+          const rect = el.getBoundingClientRect();
+          return rect.width > 1 && rect.height > 1;
+        });
+        return editors.length >= expected.length &&
+          expected.every((text, index) => normalize(editors[index]?.innerText || editors[index]?.value).includes(text));
+      })()`,
+      5_000,
+      `Bulk upload reels 描述保持完成（${page.name}）`,
+    );
     for (let index = 0; index < batch.length; index++) {
       await fillBulkUploadDescription(
         suiteApi,
@@ -6257,16 +6393,12 @@ async function publishFacebookBatchToPage(
       }
     });
     await dismissBrowserDialogIfPresent(suiteApi);
-    await suiteApi.waitForExpression(
-      `!location.href.includes('bulk_upload_composer') ||
-       /published|successfully|scheduled|Your reels|已发布|publié/i.test(document.body?.innerText || '')`,
-      300_000,
-      `Bulk upload reels 发布完成（${page.name}）`,
-    );
+    await completeBulkUploadPublication(suiteApi, page);
     await suiteApi.close();
     log(`批量 Reel 发布成功并关闭 Business Suite tab：${page.name}`);
   } catch (error) {
-    warn(`批量 Reel 发布失败，保留 Business Suite tab 供检查：${page.name}`);
+    warn(`批量 Reel 发布失败并关闭 Business Suite tab：${page.name}`);
+    await suiteApi.close().catch(() => undefined);
     throw error;
   }
 }
@@ -6495,89 +6627,35 @@ async function runFacebookPublishing(
         continue;
       }
 
-      const first = pendingPages[0];
-      try {
-        await publishFacebookBatchToPage(
-          pageApi,
-          first.page,
-          first.pending,
-          options,
+      for (const [pageIndex, entry] of pendingPages.entries()) {
+        log(
+          `按顺序发布子主页 ${pageIndex + 1}/${pendingPages.length}：${entry.page.name}`,
         );
-        for (const item of first.pending) {
-          state.published[publishKey(item.selection.title, account.username, first.page.id)] = {
-            publishedAt: new Date().toISOString(),
-            title: item.selection.title,
-          };
-        }
-        await writeJsonAtomic(PUBLISH_STATE_PATH, state);
-        log(`第一个子主页发布成功：${first.page.name}`);
-      } catch (error) {
-        completed = false;
-        failures.push({
-          account: account.username,
-          page: first.page.name,
-          error: (error as Error).message,
-        });
-        warn(`第一个子主页发布失败 ${first.page.name}：${(error as Error).message}`);
-        throw error;
-      }
-
-      const remaining = pendingPages.slice(1);
-      if (remaining.length > 0) {
-        log(`同步打开其余 ${remaining.length} 个子主页标签页`);
-        const opened: Array<{
-          page: FacebookPage;
-          pending: FacebookPublishingBatchItem[];
-          suiteApi: PinchTabApi;
-        }> = [];
-        for (const entry of remaining) {
-          const suiteApi = await openBusinessSuiteBulkTabForPage(
+        try {
+          await publishFacebookBatchToPage(
             pageApi,
             entry.page,
+            entry.pending,
+            options,
           );
-          opened.push({ ...entry, suiteApi });
-        }
-        log(`其余 ${opened.length} 个子主页开始并行发布`);
-        const results = await Promise.allSettled(
-          opened.map((entry) =>
-            publishFacebookBatchToPage(
-              pageApi,
-              entry.page,
-              entry.pending,
-              options,
-              entry.suiteApi,
-            ),
-          ),
-        );
-        const remainingFailures: Array<Record<string, unknown>> = [];
-        for (const [index, result] of results.entries()) {
-          const entry = opened[index];
-          if (result.status === "fulfilled") {
-            for (const item of entry.pending) {
-              state.published[publishKey(item.selection.title, account.username, entry.page.id)] = {
-                publishedAt: new Date().toISOString(),
-                title: item.selection.title,
-              };
-            }
-          } else {
-            remainingFailures.push({
-              account: account.username,
-              page: entry.page.name,
-              error: (result.reason as Error).message,
-            });
-            warn(`并行主页发布失败 ${entry.page.name}：${(result.reason as Error).message}`);
+          for (const item of entry.pending) {
+            state.published[publishKey(item.selection.title, account.username, entry.page.id)] = {
+              publishedAt: new Date().toISOString(),
+              title: item.selection.title,
+            };
           }
-        }
-        await writeJsonAtomic(PUBLISH_STATE_PATH, state);
-        if (remainingFailures.length > 0) {
+          await writeJsonAtomic(PUBLISH_STATE_PATH, state);
+          log(`子主页发布成功：${entry.page.name}`);
+        } catch (error) {
           completed = false;
-          failures.push(...remainingFailures);
-          throw new AppError(
-            "FACEBOOK_PARALLEL_PAGES_INCOMPLETE",
-            `账号 ${account.username} 有 ${remainingFailures.length} 个子主页并行发布失败`,
-            remainingFailures,
-          );
+          failures.push({
+            account: account.username,
+            page: entry.page.name,
+            error: (error as Error).message,
+          });
+          warn(`子主页发布失败 ${entry.page.name}：${(error as Error).message}`);
         }
+        await jitter(options, 2);
       }
     } catch (error) {
       completed = false;
@@ -6769,6 +6847,230 @@ async function mergeWorkerPublishStates(workerStateDir: string): Promise<void> {
   await writeJsonAtomic(PUBLISH_STATE_PATH, target);
 }
 
+type LoadedConfig = Awaited<ReturnType<typeof validateConfig>>;
+
+async function collectBusinessSuiteUploaderState(
+  api: PinchTabApi,
+): Promise<Record<string, unknown>> {
+  return api.evaluate<Record<string, unknown>>(`(() => {
+    const clean = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+    const visible = (el) => {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return rect.width > 1 && rect.height > 1 &&
+        style.display !== 'none' && style.visibility !== 'hidden';
+    };
+    const controls = [...document.querySelectorAll('button, a, [role="button"], [role="menuitem"]')]
+      .filter(visible)
+      .map((el) => ({
+        tag: el.tagName,
+        role: el.getAttribute('role') || '',
+        text: clean(el.innerText || el.getAttribute('aria-label')),
+        ariaLabel: clean(el.getAttribute('aria-label')),
+        disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
+      }))
+      .filter((item) => item.text)
+      .slice(0, 240);
+    const fileInputs = [...document.querySelectorAll('input[type="file"]')].map((el) => ({
+      accept: el.getAttribute('accept') || '',
+      multiple: !!el.multiple,
+      ariaLabel: clean(el.getAttribute('aria-label')),
+      title: clean(el.getAttribute('title')),
+      visible: visible(el),
+    }));
+    return {
+      title: document.title,
+      url: location.href,
+      bodyText: clean(document.body?.innerText || '').slice(0, 12000),
+      controls,
+      fileInputs,
+    };
+  })()`);
+}
+
+async function probeBusinessSuiteUploaderForPage(
+  pageApi: PinchTabApi,
+  page: FacebookPage,
+  options: CliOptions,
+): Promise<Record<string, unknown>> {
+  log(`探测子主页上传编辑器：${page.name}`);
+  const report: Record<string, unknown> = {
+    page: { id: page.id, name: page.name, url: page.url },
+  };
+  let suiteApi: PinchTabApi | undefined;
+  try {
+    await openFacebookProfileMenu(pageApi);
+    await selectFacebookProfileInSwitcher(pageApi, page.name);
+    await pageApi.waitForNetworkIdle(20_000).catch(() => undefined);
+    await verifyFacebookActiveProfile(pageApi, page.name);
+    await pageApi.navigate(page.url);
+    await pageApi.waitForExpression(
+      `document.readyState === 'complete' && !!document.querySelector('[role="main"]')`,
+      FACEBOOK_AUTH_TIMEOUT_MS,
+      `Facebook 子主页 ${page.name}`,
+    );
+    await useFacebookPageIfPrompted(pageApi, page.name);
+    const businessUrl = await getMetaBusinessSuiteUrlForPage(pageApi, page);
+    suiteApi = await pageApi.openTab(businessUrl);
+    await suiteApi.waitForExpression(
+      `document.readyState === 'complete' && /Meta Business Suite/i.test(document.title)`,
+      120_000,
+      `Meta Business Suite 首页（${page.name}）`,
+    );
+    report.businessSuite = await collectBusinessSuiteUploaderState(suiteApi);
+
+    const moreSelector = await suiteApi.evaluate<string | null>(`(() => {
+      ${cssPathFunction()}
+      const clean = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+      const visible = (el) => {
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return rect.width > 1 && rect.height > 1 &&
+          style.display !== 'none' && style.visibility !== 'hidden';
+      };
+      const more = [...document.querySelectorAll('button, [role="button"]')].find(
+        (el) => visible(el) && /^More$/i.test(clean(el.innerText || el.getAttribute('aria-label'))),
+      );
+      return more ? cssPath(more) : null;
+    })()`);
+    report.moreButtonFound = !!moreSelector;
+    if (!moreSelector) return report;
+
+    await suiteApi.action({ kind: "click", selector: moreSelector, mode: "dom" });
+    await sleep(1_500);
+    report.moreMenu = await collectBusinessSuiteUploaderState(suiteApi);
+
+    const bulkSelector = await suiteApi.evaluate<string | null>(`(() => {
+      ${cssPathFunction()}
+      const clean = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+      const item = [...document.querySelectorAll(
+        '[role="menuitem"], button, [role="button"], a'
+      )].find((el) =>
+        /^Bulk upload reels?$/i.test(clean(el.innerText || el.getAttribute('aria-label')))
+      );
+      return item ? cssPath(item) : null;
+    })()`);
+    report.bulkUploadMenuItemFound = !!bulkSelector;
+    if (!bulkSelector) return report;
+
+    await suiteApi.action({ kind: "click", selector: bulkSelector, mode: "dom" }).catch((error) => {
+      const message = (error as Error).message || "";
+      if (
+        !/unexpected page navigation|navigation_changed/i.test(message) &&
+        (!(error instanceof PinchTabHttpError) || error.status !== 409)
+      ) {
+        throw error;
+      }
+    });
+    await suiteApi.waitForNetworkIdle(20_000).catch(() => undefined);
+    await jitter(options, 1);
+    await sleep(3_000);
+    report.composer = await collectBusinessSuiteUploaderState(suiteApi);
+    return report;
+  } catch (error) {
+    report.error = (error as Error).message;
+    return report;
+  } finally {
+    await suiteApi?.close();
+  }
+}
+
+async function probeFacebookUploaderPages(
+  profileManager: ProfileManager,
+  config: LoadedConfig,
+  options: CliOptions,
+): Promise<void> {
+  const account = config.accounts.facebook.find(
+    (item) => item.username === options.facebookProbeAccount,
+  );
+  if (!account) {
+    throw new AppError(
+      "FACEBOOK_PROBE_ACCOUNT_NOT_FOUND",
+      `accounts.json 中找不到 Facebook 账号 ${options.facebookProbeAccount}`,
+    );
+  }
+  const profileName =
+    `facebook-${account.username}`.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60);
+  const profile = await profileManager.ensureProfile(
+    profileName,
+    `Facebook automation for ${account.username}`,
+    account.profileId,
+  );
+  const api = await profileManager.startProfile(profile);
+  await ensureFacebookLogin(api, account, options);
+  await saveFacebookProfileId(ACCOUNTS_PATH, account.username, profile.id);
+  const discoveredPages = await discoverFacebookPages(api, options);
+  const pages = await ensureFiveDramaFacebookPages(
+    api,
+    discoveredPages,
+    config.homepages,
+    config.automation.facebookPagesPerAccount,
+    options,
+  );
+  const currentTab = await api.request<{ tabId?: string }>("/url", {
+    timeoutMs: 5_000,
+    retries: 0,
+  }).catch(() => undefined);
+  const pageApi = currentTab?.tabId ? api.withTab(currentTab.tabId) : api;
+  const results: Array<Record<string, unknown>> = [];
+  for (const page of pages) {
+    results.push(await probeBusinessSuiteUploaderForPage(pageApi, page, options));
+  }
+  const reportPath = path.join(LOG_DIR, "facebook-uploader-probe.json");
+  await writeJsonAtomic(reportPath, {
+    account: account.username,
+    profileId: profile.id,
+    generatedAt: new Date().toISOString(),
+    results,
+  });
+  log(`上传编辑器探测完成：${reportPath}`);
+}
+
+async function checkFacebookAccounts(
+  profileManager: ProfileManager,
+  config: LoadedConfig,
+  options: CliOptions,
+): Promise<void> {
+  const accountsToCheck = options.facebookCheckAccount
+    ? config.accounts.facebook.filter(
+        (account) => account.username === options.facebookCheckAccount,
+      )
+    : config.accounts.facebook;
+  if (accountsToCheck.length === 0) {
+    throw new AppError(
+      "FACEBOOK_CHECK_ACCOUNT_NOT_FOUND",
+      `accounts.json 中找不到 Facebook 账号 ${options.facebookCheckAccount}`,
+    );
+  }
+
+  for (const account of accountsToCheck) {
+    const profileName =
+      `facebook-${account.username}`.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60);
+    const profile = await profileManager.ensureProfile(
+      profileName,
+      `Facebook automation for ${account.username}`,
+      account.profileId,
+    );
+    if (account.profileId !== profile.id) {
+      await saveFacebookProfileId(ACCOUNTS_PATH, account.username, profile.id);
+    }
+    const api = await profileManager.startProfile(profile);
+    await ensureFacebookLogin(api, account, options);
+    await saveFacebookProfileId(ACCOUNTS_PATH, account.username, profile.id);
+    log(`Facebook 账号 ${account.username} 已绑定 profile ${profile.id}`);
+    const discoveredPages = await discoverFacebookPages(api, options);
+    const pages = await ensureFiveDramaFacebookPages(
+      api,
+      discoveredPages,
+      config.homepages,
+      config.automation.facebookPagesPerAccount,
+      options,
+    );
+    log(`Facebook 检查完成：profile=${profile.id}，已发现主页 ${pages.length} 个`);
+    for (const page of pages) log(`主页：${page.name} | ${page.url}`);
+  }
+}
+
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
@@ -6805,6 +7107,14 @@ async function main(): Promise<void> {
   try {
     manager = await runtime.start();
     const profileManager = new ProfileManager(manager, runtime.token, options);
+    if (options.facebookProbeAccount) {
+      await probeFacebookUploaderPages(profileManager, config, options);
+      return;
+    }
+    if (options.facebookCheck) {
+      await checkFacebookAccounts(profileManager, config, options);
+      return;
+    }
     const storedSourceProfile = (await fileExists(SOURCE_PROFILE_PATH))
       ? await readJson<SourceProfileBinding>(SOURCE_PROFILE_PATH)
       : undefined;
@@ -6955,36 +7265,6 @@ async function main(): Promise<void> {
 
     if (options.prepareOnly) {
       log("已指定 --prepare-only，不执行 Facebook 登录、主页创建或发布");
-      return;
-    }
-
-    if (options.facebookCheck) {
-      for (const account of config.accounts.facebook) {
-        const profileName =
-          `facebook-${account.username}`.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60);
-        const profile = await profileManager.ensureProfile(
-          profileName,
-          `Facebook automation for ${account.username}`,
-          account.profileId,
-        );
-        if (account.profileId !== profile.id) {
-          await saveFacebookProfileId(ACCOUNTS_PATH, account.username, profile.id);
-        }
-        const api = await profileManager.startProfile(profile);
-        await ensureFacebookLogin(api, account, options);
-        await saveFacebookProfileId(ACCOUNTS_PATH, account.username, profile.id);
-        log(`Facebook 账号 ${account.username} 已绑定 profile ${profile.id}`);
-        const discoveredPages = await discoverFacebookPages(api, options);
-        const pages = await ensureFiveDramaFacebookPages(
-          api,
-          discoveredPages,
-          config.homepages,
-          config.automation.facebookPagesPerAccount,
-          options,
-        );
-        log(`Facebook 检查完成：profile=${profile.id}，已发现主页 ${pages.length} 个`);
-        for (const page of pages) log(`主页：${page.name} | ${page.url}`);
-      }
       return;
     }
 

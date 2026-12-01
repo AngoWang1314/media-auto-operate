@@ -83,8 +83,14 @@ reCAPTCHA、2FA 或未知验证时，脚本默认允许在可见 Chrome 窗口�
 - 创建主页的类别固定选择“Episode”，并验证类别已成功添加。
 - 每个新建主页会在 Creator 向导中上传 `logo.jpg` 作为头像和背景图，然后依次
   点击 `Next`、`Skip`、`Done` 完成创建。
-- 每个主页通过 `Reels → Create reel` 发布一次同一短剧视频，填写推广文案，
-  点击 `Next`，开启 `Add AI label`，最后点击 `Post`。
+- 每个主页通过 `Meta Business Suite → More → Bulk upload reels` 发布当前短剧
+  视频，填写推广文案后点击 `Publish`。
+- 主页严格按顺序处理：发布完成弹窗出现后先点击 `Done`，再关闭该主页的
+  Business Suite 标签，之后才切换和打开下一个主页。
+- 后续主页的 `Add videos` 按钮可能显示在页面右上角；脚本通过视频文件输入框
+  上传，不依赖按钮坐标。
+- 页面跳转、身份切换、编辑器加载和描述写入都优先轮询实际 DOM 内容；内容
+  就绪后立即继续，仅在点击节奏和上传检查等必要位置保留短延迟。
 - 全部主页成功后才把英文短剧名追加到 `videos/published.json`。
 - 中途失败时，已完成的主页写入 `videos/publish-state.json`。重跑不会重复
   发布已经成功的主页。
