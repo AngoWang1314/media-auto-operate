@@ -52,15 +52,27 @@ npm run publish
 
 王牌智媒使用一个独立标签页，三个短剧采集完后关闭。BigSpy 使用另一个标签页，
 三个短剧的搜索、详情和下载都在同一标签页完成后再关闭。王牌智媒和 BigSpy
-共用同一个 PinchTab profile。2FA 工具则临时使用对应 Facebook 账号的 profile
-新开标签页，取码后立即关闭。
+共用同一个 PinchTab profile。
+
+Facebook TOTP 验证码由 Node.js 在本地计算，支持 Base32 密钥和完整的
+`otpauth://totp/...` URI，不再打开第三方验证码网站。
 
 王牌智媒/BigSpy 的共享 profileId 保存在 `source-profile.json`，后续运行优先
 读取该文件复用。Facebook 每个账号的 profileId 保存在 `accounts.json` 对应
 账号记录中，脚本登录成功后会再次写回绑定。
 
+王牌智媒和 BigSpy 完成本次视频下载后会立即停止共用 profile 的浏览器实例，
+不再占用资源；profile 数据仍保留，供下次运行直接复用。
+
 PinchTab 管理服务及目标 profile 实例都会先检测：已经运行则直接复用，不会
 重复启动；由脚本启动的浏览器实例会在结束时统一清理。
+
+每个 Facebook 账号由一个独立子进程处理。该账号完成或失败后，会先关闭对应
+profile 和浏览器，再让子进程退出；调度器收到退出事件后立即启动下一个账号，
+释放并发槽位。
+
+同一账号的全部子主页发布成功后，脚本会立即关闭该账号的 Facebook profile，
+不需要等待其余账号或整个发布批次结束。
 
 BigSpy 只读取搜索结果第一页，按“人气值”选择最高的一条，不翻页。若出现
 “今日搜索次数已用完”，脚本会关闭提示并继续使用当前第一页结果。
@@ -71,7 +83,11 @@ BigSpy 只读取搜索结果第一页，按“人气值”选择最高的一条�
 
 未登录时会直接使用 `accounts.json` 中的账号登录，不需要额外参数。出现
 reCAPTCHA、2FA 或未知验证时，脚本默认允许在可见 Chrome 窗口中等待人工完成
-验证；出现自拍/真人验证时仍会立即停止，建议更换账号。
+验证，最多等待 60 秒；超时后关闭当前 profile 和浏览器并处理下一个账号。
+出现自拍/真人验证时仍会立即停止，建议更换账号。
+
+人工校验超时的账号会在 `accounts.json` 中自动写入 `needVerify: true`。后续
+发布批次会跳过这些账号；人工完成校验后将该字段改为 `false` 或删除即可恢复。
 
 ## 主页规则
 
@@ -85,8 +101,9 @@ reCAPTCHA、2FA 或未知验证时，脚本默认允许在可见 Chrome 窗口�
   点击 `Next`、`Skip`、`Done` 完成创建。
 - 每个主页通过 `Meta Business Suite → More → Bulk upload reels` 发布当前短剧
   视频，填写推广文案后点击 `Publish`。
-- 主页严格按顺序处理：发布完成弹窗出现后先点击 `Done`，再关闭该主页的
-  Business Suite 标签，之后才切换和打开下一个主页。
+- 第一个主页单独发布；其余主页预打开 Business Suite 标签后并行发布。
+- 每个并行任务在自己的发布弹窗出现后点击 `Done`，等待 3 秒后关闭该主页的
+  Business Suite 标签。
 - 后续主页的 `Add videos` 按钮可能显示在页面右上角；脚本通过视频文件输入框
   上传，不依赖按钮坐标。
 - 页面跳转、身份切换、编辑器加载和描述写入都优先轮询实际 DOM 内容；内容
@@ -105,7 +122,6 @@ reCAPTCHA、2FA 或未知验证时，脚本默认允许在可见 Chrome 窗口�
 - BigSpy 短剧筛选：`#is_theater`
 - BigSpy 创意详情：`button[aria-label="创意详情"]`
 - BigSpy 视频源：详情弹窗内 `<video>`
-- 2FA 工具：`#totp-secret`
 
 视频下载先尝试从 BigSpy 的 CDN URL 流式写入 `videos/`，网络中断时使用
 `.part` 文件和 HTTP Range 断点续传；下载完整后才重命名为 `.mp4`。

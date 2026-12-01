@@ -13,6 +13,7 @@ import {
   access,
   appendFile,
   mkdir,
+  open,
   readFile,
   readdir,
   rename,
@@ -21,7 +22,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
-import { createHash, randomInt } from "node:crypto";
+import { createHash, createHmac, randomInt } from "node:crypto";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -46,10 +47,10 @@ const LOG_DIR = path.join(SCRIPT_DIR, "logs");
 
 const WANG_HOME_URL = "https://haiwai.yd126.com/h5/next/abroad/home";
 const BIGSPY_AD_LIBRARY_URL = "https://app.bigspy.com/zh/adspy/ad-library";
-const TWO_FA_URL = "https://2fasml.com/";
 const FACEBOOK_HOME_URL = "https://www.facebook.com/";
 const FACEBOOK_AUTH_TIMEOUT_MS = 120_000;
 const FACEBOOK_HUMAN_VERIFICATION_POLL_MS = 3_000;
+const FACEBOOK_HUMAN_VERIFICATION_TIMEOUT_MS = 60_000;
 const FACEBOOK_HUMAN_VERIFICATION_LOG_INTERVAL_MS = 30_000;
 const PROFILE_START_TIMEOUT_MS = 180_000;
 const PERSISTED_INSTANCE_PROBE_TIMEOUT_MS = 12_000;
@@ -71,6 +72,7 @@ interface FacebookAccount {
   "2fa"?: string;
   twoFactorSecret?: string;
   otpSecret?: string;
+  needVerify?: boolean;
   profileId?: string;
   lastPublishedDate?: string;
   homepages?: HomepageDraft[];
@@ -238,6 +240,115 @@ function normalizedTitle(value: string): string {
     .normalize("NFKC")
     .toLocaleLowerCase("en-US")
     .replace(/\s+/g, " ");
+}
+
+type TotpAlgorithm = "sha1" | "sha256" | "sha512";
+
+export interface TotpParameters {
+  secret: string;
+  digits: number;
+  periodSeconds: number;
+  algorithm: TotpAlgorithm;
+}
+
+export function parseTotpParameters(value: string): TotpParameters {
+  const raw = cleanText(value);
+  if (!raw) {
+    throw new AppError("TOTP_SECRET_EMPTY", "TOTP 密钥为空");
+  }
+  if (!/^otpauth:\/\//i.test(raw)) {
+    return {
+      secret: raw,
+      digits: 6,
+      periodSeconds: 30,
+      algorithm: "sha1",
+    };
+  }
+
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new AppError("TOTP_URI_INVALID", "otpauth URI 格式无效");
+  }
+  if (url.protocol !== "otpauth:" || url.host.toLocaleLowerCase() !== "totp") {
+    throw new AppError(
+      "TOTP_URI_UNSUPPORTED",
+      "只支持 otpauth://totp/... 格式的 TOTP URI",
+    );
+  }
+
+  const secret = cleanText(url.searchParams.get("secret") || "");
+  const digits = Number(url.searchParams.get("digits") || 6);
+  const periodSeconds = Number(url.searchParams.get("period") || 30);
+  const algorithm = cleanText(url.searchParams.get("algorithm") || "SHA1")
+    .toLocaleLowerCase("en-US") as TotpAlgorithm;
+  if (!secret) {
+    throw new AppError("TOTP_SECRET_EMPTY", "otpauth URI 中没有 secret");
+  }
+  if (!Number.isInteger(digits) || digits < 6 || digits > 8) {
+    throw new AppError("TOTP_DIGITS_INVALID", "TOTP digits 必须在 6-8 之间");
+  }
+  if (!Number.isInteger(periodSeconds) || periodSeconds <= 0 || periodSeconds > 3600) {
+    throw new AppError("TOTP_PERIOD_INVALID", "TOTP period 必须是 1-3600 秒");
+  }
+  if (!["sha1", "sha256", "sha512"].includes(algorithm)) {
+    throw new AppError("TOTP_ALGORITHM_INVALID", `不支持的 TOTP 算法：${algorithm}`);
+  }
+  return { secret, digits, periodSeconds, algorithm };
+}
+
+export function decodeBase32Secret(secret: string): Buffer {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const normalized = cleanText(secret)
+    .replace(/[\s-]+/g, "")
+    .replace(/=+$/g, "")
+    .toLocaleUpperCase("en-US");
+  if (!normalized || /[^A-Z2-7]/.test(normalized)) {
+    throw new AppError("TOTP_SECRET_INVALID", "TOTP 密钥不是有效的 Base32");
+  }
+
+  const bytes: number[] = [];
+  let buffer = 0;
+  let bits = 0;
+  for (const character of normalized) {
+    buffer = ((buffer << 5) | alphabet.indexOf(character)) & 0xffff_ffff;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buffer >>> bits) & 0xff);
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+export function generateTotpAt(parameters: TotpParameters, timestampMs: number): string {
+  const counter = Math.floor(timestampMs / 1000 / parameters.periodSeconds);
+  const message = Buffer.alloc(8);
+  message.writeBigUInt64BE(BigInt(counter));
+  const digest = createHmac(parameters.algorithm, decodeBase32Secret(parameters.secret))
+    .update(message)
+    .digest();
+  const offset = digest[digest.length - 1] & 0x0f;
+  const binary =
+    (((digest[offset] & 0x7f) << 24) |
+      ((digest[offset + 1] & 0xff) << 16) |
+      ((digest[offset + 2] & 0xff) << 8) |
+      (digest[offset + 3] & 0xff)) >>>
+    0;
+  return String(binary % 10 ** parameters.digits).padStart(parameters.digits, "0");
+}
+
+export async function generateLocalTotp(value: string): Promise<string> {
+  const parameters = parseTotpParameters(value);
+  let timestampMs = Date.now();
+  const elapsedSeconds = (timestampMs / 1000) % parameters.periodSeconds;
+  const remainingSeconds = parameters.periodSeconds - elapsedSeconds;
+  if (remainingSeconds < 2) {
+    await sleep(Math.ceil((remainingSeconds + 0.1) * 1000));
+    timestampMs = Date.now();
+  }
+  return generateTotpAt(parameters, timestampMs);
 }
 
 function safeFilename(value: string): string {
@@ -659,7 +770,6 @@ function renderRuntimeConfig(
         "www.facebook.com",
         "facebook.com",
         "*.facebook.com",
-        "2fasml.com",
       ],
       downloadAllowedDomains: [
         "app.bigspy.com",
@@ -1752,18 +1862,83 @@ class ProfileManager {
     );
   }
 
-  async stopProfile(profile: ProfileSummary): Promise<void> {
-    await this.manager.request(
-      `/profiles/${encodeURIComponent(profile.id)}/stop`,
-      {
-        body: {},
-        timeoutMs: 60_000,
-        retries: 0,
-      },
-    ).catch((error) => {
-      warn(`停止 Facebook profile ${profile.id} 失败：${(error as Error).message}`);
-    });
-    await this.forgetInstance(profile.id);
+  async stopProfile(profile: ProfileSummary): Promise<boolean> {
+    let stopRequested = false;
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        await this.manager.request(
+          `/profiles/${encodeURIComponent(profile.id)}/stop`,
+          {
+            body: {},
+            timeoutMs: 60_000,
+            retries: 0,
+          },
+        );
+        stopRequested = true;
+        break;
+      } catch (error) {
+        lastError = error;
+        warn(
+          `停止 profile ${profile.id} 请求失败（${attempt}/2）：${(error as Error).message}`,
+        );
+        await sleep(500);
+      }
+    }
+    if (!stopRequested) {
+      warn(`profile ${profile.id} 未能成功发出停止请求：${String(lastError)}`);
+      return false;
+    }
+
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      try {
+        const instance = await this.manager.request<InstanceSummary>(
+          `/profiles/${encodeURIComponent(profile.id)}/instance`,
+          { timeoutMs: 5_000, retries: 0 },
+        );
+        const status = String(instance?.status || "").toLocaleLowerCase();
+        if (!instance?.port || status === "stopped" || status === "error") {
+          await this.forgetInstance(profile.id);
+          return true;
+        }
+      } catch (error) {
+        if (error instanceof PinchTabHttpError && error.status === 404) {
+          await this.forgetInstance(profile.id);
+          return true;
+        }
+        lastError = error;
+      }
+      await sleep(500);
+    }
+    warn(`profile ${profile.id} 停止确认超时：${String(lastError || "")}`);
+    return false;
+  }
+}
+
+async function withFacebookAccountsLock<T>(
+  accountsPath: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const lockPath = `${accountsPath}.lock`;
+  const deadline = Date.now() + 10_000;
+  let lockHandle: Awaited<ReturnType<typeof open>> | undefined;
+  while (!lockHandle) {
+    try {
+      lockHandle = await open(lockPath, "wx");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST" || Date.now() >= deadline) {
+        throw error;
+      }
+      await sleep(50);
+    }
+  }
+  try {
+    return await task();
+  } finally {
+    await lockHandle.close().catch(() => undefined);
+    await unlink(lockPath).catch(() => undefined);
   }
 }
 
@@ -1772,13 +1947,39 @@ async function saveFacebookProfileId(
   username: string,
   profileId: string,
 ): Promise<void> {
-  const accounts = await readJson<AccountsFile>(accountsPath);
-  const account = accounts.facebook.find((item) => item.username === username);
-  if (!account) {
-    throw new AppError("ACCOUNT_NOT_FOUND", `accounts.json 中找不到 Facebook 账号 ${username}`);
-  }
-  account.profileId = profileId;
-  await writeJsonAtomic(accountsPath, accounts);
+  await withFacebookAccountsLock(accountsPath, async () => {
+    const accounts = await readJson<AccountsFile>(accountsPath);
+    const account = accounts.facebook.find((item) => item.username === username);
+    if (!account) {
+      throw new AppError("ACCOUNT_NOT_FOUND", `accounts.json 中找不到 Facebook 账号 ${username}`);
+    }
+    account.profileId = profileId;
+    await writeJsonAtomic(accountsPath, accounts);
+  });
+}
+
+async function saveFacebookNeedVerify(
+  accountsPath: string,
+  username: string,
+  needVerify = true,
+): Promise<void> {
+  await withFacebookAccountsLock(accountsPath, async () => {
+    const accounts = await readJson<AccountsFile>(accountsPath);
+    const account = accounts.facebook.find((item) => item.username === username);
+    if (!account) {
+      throw new AppError("ACCOUNT_NOT_FOUND", `accounts.json 中找不到账号 ${username}`);
+    }
+    if (account.needVerify === needVerify) return;
+    account.needVerify = needVerify;
+    await writeJsonAtomic(accountsPath, accounts);
+  });
+}
+
+function isFacebookHumanVerificationTimeout(error: unknown): boolean {
+  return (
+    error instanceof AppError &&
+    error.code === "FACEBOOK_HUMAN_VERIFICATION_TIMEOUT"
+  );
 }
 
 function currentShanghaiDate(): string {
@@ -1798,16 +1999,18 @@ async function saveFacebookPublishedDate(
   username: string,
   date = currentShanghaiDate(),
 ): Promise<void> {
-  const accounts = await readJson<AccountsFile>(accountsPath);
-  const account = accounts.facebook.find((item) => item.username === username);
-  if (!account) {
-    throw new AppError(
-      "ACCOUNT_NOT_FOUND",
-      `accounts.json 中找不到 Facebook 账号 ${username}`,
-    );
-  }
-  account.lastPublishedDate = date;
-  await writeJsonAtomic(accountsPath, accounts);
+  await withFacebookAccountsLock(accountsPath, async () => {
+    const accounts = await readJson<AccountsFile>(accountsPath);
+    const account = accounts.facebook.find((item) => item.username === username);
+    if (!account) {
+      throw new AppError(
+        "ACCOUNT_NOT_FOUND",
+        `accounts.json 中找不到 Facebook 账号 ${username}`,
+      );
+    }
+    account.lastPublishedDate = date;
+    await writeJsonAtomic(accountsPath, accounts);
+  });
 }
 
 async function findVisibleClickableByText(
@@ -3224,9 +3427,10 @@ async function waitForFacebookHumanVerification(
   if (!state.inChallenge) return false;
 
   log(
-    `${label}检测到 Facebook 人工校验（${state.kind}）。请直接在当前有头浏览器窗口完成验证，脚本会持续轮询并自动继续。`,
+    `${label}检测到 Facebook 人工校验（${state.kind}）。请在 60 秒内于当前有头浏览器完成验证。`,
   );
   const startedAt = Date.now();
+  const deadline = startedAt + FACEBOOK_HUMAN_VERIFICATION_TIMEOUT_MS;
   let lastReminderAt = startedAt;
 
   for (;;) {
@@ -3251,10 +3455,17 @@ async function waitForFacebookHumanVerification(
     }
 
     const now = Date.now();
+    if (now >= deadline) {
+      throw new AppError(
+        "FACEBOOK_HUMAN_VERIFICATION_TIMEOUT",
+        `${label}人工校验超过 60 秒未完成，已停止当前账号`,
+        { kind: state.kind, url: state.url },
+      );
+    }
     if (now - lastReminderAt >= FACEBOOK_HUMAN_VERIFICATION_LOG_INTERVAL_MS) {
       const elapsedSeconds = Math.floor((now - startedAt) / 1000);
       log(
-        `仍在等待 Facebook 人工校验（${state.kind}），已等待 ${elapsedSeconds} 秒。请在当前浏览器完成验证，无需重启脚本。`,
+        `仍在等待 Facebook 人工校验（${state.kind}），已等待 ${elapsedSeconds} 秒，超过 60 秒将关闭当前 profile。`,
       );
       lastReminderAt = now;
     }
@@ -3289,6 +3500,7 @@ async function waitForFacebookManualTwoFactorCompletion(
   label: string,
 ): Promise<void> {
   const startedAt = Date.now();
+  const deadline = startedAt + FACEBOOK_HUMAN_VERIFICATION_TIMEOUT_MS;
   let lastReminderAt = startedAt;
   for (;;) {
     const state = await inspectFacebookHumanVerification(api);
@@ -3299,10 +3511,16 @@ async function waitForFacebookManualTwoFactorCompletion(
       if (ready) return;
     }
     const now = Date.now();
+    if (now >= deadline) {
+      throw new AppError(
+        "FACEBOOK_HUMAN_VERIFICATION_TIMEOUT",
+        `${label}超过 60 秒未完成，已停止当前账号`,
+      );
+    }
     if (now - lastReminderAt >= FACEBOOK_HUMAN_VERIFICATION_LOG_INTERVAL_MS) {
       const elapsedSeconds = Math.floor((now - startedAt) / 1000);
       log(
-        `仍在等待人工完成 Facebook 验证，已等待 ${elapsedSeconds} 秒。请在当前浏览器继续操作，脚本不会因超时退出。`,
+        `仍在等待人工完成 Facebook 验证，已等待 ${elapsedSeconds} 秒，超过 60 秒将关闭当前 profile。`,
       );
       lastReminderAt = now;
     }
@@ -3539,23 +3757,14 @@ async function ensureFacebookLogin(
         account.twoFactorSecret || account.otpSecret || account["2fa"] || "",
       );
       if (secret) {
-        log("2FA 使用当前 Facebook profile 的临时标签页");
-        const twoFaApi = await api.openTab(TWO_FA_URL);
         try {
-          await twoFaApi.waitForText("2FA验证码生成器", 30000);
-          await dismissTwoFactorPopups(twoFaApi);
-          await twoFaApi.waitForExpression(
-            `!!document.querySelector('#totp-secret')`,
-            30000,
-            "2FA 工具输入框",
+          code = await generateLocalTotp(secret);
+          log("2FA 验证码已在本地生成");
+        } catch (error) {
+          throw new AppError(
+            "FACEBOOK_2FA_TOTP_INVALID",
+            `账号 ${account.username} 的 TOTP 配置无效：${(error as Error).message}`,
           );
-          await twoFaApi.fill("#totp-secret", secret);
-          await dismissTwoFactorPopups(twoFaApi);
-          const generateSelector = await clickVisibleText(twoFaApi, ["获取验证码"]);
-          code = await waitForTwoFactorCode(twoFaApi, generateSelector);
-          await twoFaApi.close();
-        } finally {
-          await twoFaApi.close().catch(() => undefined);
         }
       }
     }
@@ -6101,16 +6310,7 @@ async function completeBulkUploadPublication(
   }
   log(`点击 Bulk upload reels 发布完成弹窗 Done：${page.name}`);
   await api.action({ kind: "click", selector: doneSelector, mode: "dom" });
-  await api.waitForExpression(
-    `!location.href.includes('bulk_upload_composer') ||
-     ![...document.querySelectorAll('button, [role="button"]')].some((el) =>
-       /^(Done|Terminé|完成)$/i.test(
-         (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim()
-       )
-     )`,
-    120_000,
-    `Bulk upload reels Done 已关闭（${page.name}）`,
-  );
+  await sleep(3_000);
 }
 
 async function fillBulkUploadDescription(
@@ -6145,13 +6345,54 @@ async function fillBulkUploadDescription(
     if (normalizedTitle(state.text).includes(normalizedTitle(description))) {
       return;
     }
-    await api.action({ kind: "focus", selector: state.selector });
-    await api.action({ kind: "press", key: "ctrl+a" }).catch(() => undefined);
-    await api.action({
-      kind: "type",
-      selector: state.selector,
-      text: description,
-    });
+    const inserted = await api.evaluate<boolean>(`(() => {
+      const visible = (el) => {
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return rect.width > 1 && rect.height > 1 &&
+          style.display !== 'none' && style.visibility !== 'hidden';
+      };
+      const editors = [...document.querySelectorAll(
+        '[contenteditable="true"][role="textbox"], textarea[aria-label*="Write into the dialogue box"]'
+      )].filter(visible);
+      const editor = editors[${index}];
+      if (!editor) return false;
+      editor.focus();
+      if (editor instanceof HTMLTextAreaElement) {
+        const setter = Object.getOwnPropertyDescriptor(
+          HTMLTextAreaElement.prototype,
+          'value',
+        )?.set;
+        if (!setter) return false;
+        setter.call(editor, ${JSON.stringify(description)});
+        editor.dispatchEvent(new InputEvent('input', {
+          bubbles: true,
+          inputType: 'insertText',
+          data: ${JSON.stringify(description)},
+        }));
+        editor.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      }
+      const selection = getSelection();
+      if (!selection) return false;
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      try {
+        return document.execCommand('insertText', false, ${JSON.stringify(description)});
+      } catch {
+        return false;
+      }
+    })()`).catch(() => false);
+    if (!inserted) {
+      await api.action({ kind: "focus", selector: state.selector });
+      await api.action({ kind: "press", key: "ctrl+a" }).catch(() => undefined);
+      await api.action({
+        kind: "keyboard-type",
+        text: description,
+      });
+    }
     for (let poll = 0; poll < 20; poll++) {
       await sleep(200);
       const actual = await api.evaluate<string | null>(`(() => {
@@ -6212,11 +6453,17 @@ async function publishFacebookBatchToPage(
   page: FacebookPage,
   batch: FacebookPublishingBatchItem[],
   options: CliOptions,
+  preopenedSuiteApi?: PinchTabApi,
 ): Promise<void> {
   log(`准备批量发布：${page.name}`);
-  const suiteApi = await openBusinessSuiteBulkTabForPage(pageApi, page);
+  const suiteApi =
+    preopenedSuiteApi || await openBusinessSuiteBulkTabForPage(pageApi, page);
   try {
-    log(`Business Suite 批量上传页已就绪：${page.name}`);
+    log(
+      preopenedSuiteApi
+        ? `并行使用已打开的 Business Suite tab：${page.name}`
+        : `Business Suite 批量上传页已就绪：${page.name}`,
+    );
     const fileSelector = await suiteApi.evaluate<string | null>(`(() => {
       ${cssPathFunction()}
       const input = [...document.querySelectorAll('input[type="file"]')]
@@ -6308,7 +6555,7 @@ async function publishFacebookBatchToPage(
         facebookReelDescription(batch[index].selection),
       );
       log(`Bulk upload 描述已确认 ${index + 1}/${batch.length}：${page.name}`);
-      await jitter(options, 0.8);
+      await jitter(options, 0.15);
     }
     await suiteApi.waitForExpression(
       `(() => {
@@ -6329,13 +6576,6 @@ async function publishFacebookBatchToPage(
       5_000,
       `Bulk upload reels 描述保持完成（${page.name}）`,
     );
-    for (let index = 0; index < batch.length; index++) {
-      await fillBulkUploadDescription(
-        suiteApi,
-        index,
-        facebookReelDescription(batch[index].selection),
-      );
-    }
     await suiteApi.waitForExpression(
       `(() => {
         const text = document.body?.innerText || '';
@@ -6627,38 +6867,132 @@ async function runFacebookPublishing(
         continue;
       }
 
-      for (const [pageIndex, entry] of pendingPages.entries()) {
-        log(
-          `按顺序发布子主页 ${pageIndex + 1}/${pendingPages.length}：${entry.page.name}`,
+      const first = pendingPages[0];
+      log(`先发布第一个子主页：${first.page.name}`);
+      try {
+        await publishFacebookBatchToPage(
+          pageApi,
+          first.page,
+          first.pending,
+          options,
         );
-        try {
-          await publishFacebookBatchToPage(
-            pageApi,
-            entry.page,
-            entry.pending,
-            options,
-          );
-          for (const item of entry.pending) {
-            state.published[publishKey(item.selection.title, account.username, entry.page.id)] = {
-              publishedAt: new Date().toISOString(),
-              title: item.selection.title,
-            };
-          }
-          await writeJsonAtomic(PUBLISH_STATE_PATH, state);
-          log(`子主页发布成功：${entry.page.name}`);
-        } catch (error) {
-          completed = false;
-          failures.push({
-            account: account.username,
-            page: entry.page.name,
-            error: (error as Error).message,
-          });
-          warn(`子主页发布失败 ${entry.page.name}：${(error as Error).message}`);
+        for (const item of first.pending) {
+          state.published[publishKey(item.selection.title, account.username, first.page.id)] = {
+            publishedAt: new Date().toISOString(),
+            title: item.selection.title,
+          };
         }
-        await jitter(options, 2);
+        await writeJsonAtomic(PUBLISH_STATE_PATH, state);
+        log(`第一个子主页发布成功：${first.page.name}`);
+      } catch (error) {
+        completed = false;
+        if (isFacebookHumanVerificationTimeout(error)) {
+          await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
+            () => undefined,
+          );
+        }
+        failures.push({
+          account: account.username,
+          page: first.page.name,
+          error: (error as Error).message,
+        });
+        warn(`第一个子主页发布失败 ${first.page.name}：${(error as Error).message}`);
+        throw error;
+      }
+
+      const remaining = pendingPages.slice(1);
+      if (remaining.length > 0) {
+        log(`预打开其余 ${remaining.length} 个子主页 Business Suite tab`);
+        const opened: Array<{
+          page: FacebookPage;
+          pending: FacebookPublishingBatchItem[];
+          suiteApi: PinchTabApi;
+        }> = [];
+        const parallelFailures: Array<Record<string, unknown>> = [];
+        for (const entry of remaining) {
+          try {
+            const suiteApi = await openBusinessSuiteBulkTabForPage(
+              pageApi,
+              entry.page,
+            );
+            opened.push({ ...entry, suiteApi });
+          } catch (error) {
+            if (isFacebookHumanVerificationTimeout(error)) {
+              await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
+                () => undefined,
+              );
+            }
+            parallelFailures.push({
+              account: account.username,
+              page: entry.page.name,
+              error: (error as Error).message,
+            });
+            warn(`预打开子主页失败 ${entry.page.name}：${(error as Error).message}`);
+          }
+        }
+
+        if (opened.length > 0) {
+          log(`其余 ${opened.length} 个子主页开始并行发布`);
+          const results = await Promise.allSettled(
+            opened.map((entry) =>
+              publishFacebookBatchToPage(
+                pageApi,
+                entry.page,
+                entry.pending,
+                options,
+                entry.suiteApi,
+              ),
+            ),
+          );
+          for (const [index, result] of results.entries()) {
+            const entry = opened[index];
+            if (result.status === "fulfilled") {
+              for (const item of entry.pending) {
+                state.published[publishKey(item.selection.title, account.username, entry.page.id)] = {
+                  publishedAt: new Date().toISOString(),
+                  title: item.selection.title,
+                };
+              }
+              log(`并行子主页发布成功：${entry.page.name}`);
+            } else {
+              if (isFacebookHumanVerificationTimeout(result.reason)) {
+                await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
+                  () => undefined,
+                );
+              }
+              parallelFailures.push({
+                account: account.username,
+                page: entry.page.name,
+                error: (result.reason as Error).message,
+              });
+              warn(`并行子主页发布失败 ${entry.page.name}：${(result.reason as Error).message}`);
+            }
+          }
+        }
+
+        await writeJsonAtomic(PUBLISH_STATE_PATH, state);
+        if (parallelFailures.length > 0) {
+          completed = false;
+          failures.push(...parallelFailures);
+          throw new AppError(
+            "FACEBOOK_PARALLEL_PAGES_INCOMPLETE",
+            `账号 ${account.username} 有 ${parallelFailures.length} 个子主页并行发布失败`,
+            parallelFailures,
+          );
+        }
       }
     } catch (error) {
       completed = false;
+      if (isFacebookHumanVerificationTimeout(error)) {
+        await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
+          (updateError) => {
+            warn(
+              `标记账号需要人工校验失败 ${account.username}：${(updateError as Error).message}`,
+            );
+          },
+        );
+        warn(`账号 ${account.username} 已标记 needVerify=true，后续发布将跳过`);
+      }
       failures.push({
         account: account.username,
         page: null,
@@ -6710,6 +7044,12 @@ async function runFacebookAccountWorker(options: CliOptions): Promise<void> {
       `accounts.json 中找不到 Facebook 账号 ${options.workerAccount}`,
     );
   }
+  if (account.needVerify) {
+    throw new AppError(
+      "FACEBOOK_ACCOUNT_NEEDS_VERIFICATION",
+      `账号 ${account.username} 已标记 needVerify=true，跳过发布`,
+    );
+  }
   const batchFile = await readJson<FacebookPublishingBatchFile>(options.batchFile);
   if (!Array.isArray(batchFile.items) || batchFile.items.length === 0) {
     throw new AppError("FACEBOOK_WORKER_BATCH_EMPTY", "账号子进程收到空素材批次");
@@ -6756,13 +7096,36 @@ async function runFacebookAccountWorker(options: CliOptions): Promise<void> {
       false,
     );
     succeeded = true;
+    await new ProfileManager(manager, runtime.token, options).stopProfile(profile);
+    log(`全部子主页发布完成，已关闭 Facebook profile 和浏览器：${account.username}`);
+    profile = undefined;
     log(`Facebook 账号子进程发布完成：${account.username}`);
+  } catch (error) {
+    if (isFacebookHumanVerificationTimeout(error)) {
+      await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
+        (updateError) => {
+          warn(
+            `标记账号需要人工校验失败 ${account.username}：${(updateError as Error).message}`,
+          );
+        },
+      );
+      warn(`账号 ${account.username} 已标记 needVerify=true，后续发布将跳过`);
+    }
+    throw error;
   } finally {
-    if (profile && manager && succeeded) {
-      await new ProfileManager(manager, runtime.token, options).stopProfile(profile);
-      log(`已关闭 Facebook profile 和浏览器：${account.username}`);
+    if (profile && manager) {
+      try {
+        await new ProfileManager(manager, runtime.token, options).stopProfile(profile);
+        log(`已关闭 Facebook profile 和浏览器：${account.username}`);
+      } catch (error) {
+        warn(`关闭 Facebook profile 失败 ${account.username}：${(error as Error).message}`);
+      }
     }
     await runtime.stop();
+    log(
+      `Facebook 账号子进程退出，释放并发槽位：${account.username}` +
+        (succeeded ? "" : "（未完成）"),
+    );
   }
 }
 
@@ -6816,6 +7179,7 @@ async function runAccountWorkers(
           );
           child.once("exit", (code) => resolve({ username, code }));
         });
+        log(`Facebook 账号子进程已退出，调度下一账号：${username}`);
         if (result.code === 0 && onAccountSuccess) {
           const update = accountWriteQueue.then(() => onAccountSuccess(username));
           accountWriteQueue = update.catch(() => undefined);
@@ -7102,11 +7466,21 @@ async function main(): Promise<void> {
   log("启动独立 PinchTab 运行时");
   const runtime = new PinchTabRuntime(options);
   let manager: PinchTabApi | undefined;
+  let profileManager: ProfileManager | undefined;
   let serviceApi: PinchTabApi | undefined;
+  let sourceProfile: ProfileSummary | undefined;
+  let sourceProfileStopped = false;
+  const stopSourceProfile = async (): Promise<void> => {
+    if (!profileManager || !sourceProfile || sourceProfileStopped) return;
+    sourceProfileStopped = true;
+    await profileManager.stopProfile(sourceProfile);
+    serviceApi = undefined;
+    log(`王牌智媒 / BigSpy profile 已停止：${sourceProfile.name || sourceProfile.id}`);
+  };
 
   try {
     manager = await runtime.start();
-    const profileManager = new ProfileManager(manager, runtime.token, options);
+    profileManager = new ProfileManager(manager, runtime.token, options);
     if (options.facebookProbeAccount) {
       await probeFacebookUploaderPages(profileManager, config, options);
       return;
@@ -7124,6 +7498,7 @@ async function main(): Promise<void> {
       "Shared profile for 王牌智媒 and BigSpy",
       cleanText(storedSourceProfile?.profileId) || undefined,
     );
+    sourceProfile = serviceProfile;
     await writeJsonAtomic(SOURCE_PROFILE_PATH, {
       profileId: serviceProfile.id,
       profileName: serviceProfile.name || serviceProfileName,
@@ -7227,6 +7602,8 @@ async function main(): Promise<void> {
       }
     }
 
+    await stopSourceProfile();
+
     const batch: FacebookPublishingBatchItem[] = [];
     for (const selection of selections) {
       const downloaded = creativeByTitle.get(normalizedTitle(selection.title));
@@ -7276,8 +7653,26 @@ async function main(): Promise<void> {
       items: batch,
     } satisfies FacebookPublishingBatchFile);
 
+    const skippedVerificationAccounts = config.accounts.facebook.filter(
+      (account) => account.needVerify,
+    );
+    if (skippedVerificationAccounts.length > 0) {
+      warn(
+        `跳过 needVerify=true 的 Facebook 账号：${skippedVerificationAccounts
+          .map((account) => account.username)
+          .join(" / ")}`,
+      );
+    }
+    const publishableAccounts = config.accounts.facebook.filter(
+      (account) => !account.needVerify,
+    );
+    if (publishableAccounts.length === 0) {
+      warn("没有 needVerify=false 的 Facebook 账号，本次不执行发布");
+      return;
+    }
+
     const workers = await runAccountWorkers(
-      config.accounts.facebook.map((account) => account.username),
+      publishableAccounts.map((account) => account.username),
       config.automation.maxFacebookAccountProcesses,
       batchFile,
       workerStateDir,
@@ -7304,22 +7699,25 @@ async function main(): Promise<void> {
     }
     log(`全部 Facebook 账号子进程发布完成：${workers.length} 个账号`);
   } finally {
+    await stopSourceProfile();
     await runtime.stop();
   }
 }
 
-main().catch((error: unknown) => {
-  const appError =
-    error instanceof AppError
-      ? error
-      : new AppError("UNEXPECTED", error instanceof Error ? error.message : String(error));
-  console.error(`\n[${appError.code}] ${appError.message}`);
-  if (appError.details !== undefined) {
-    console.error(
-      typeof appError.details === "string"
-        ? appError.details
-        : JSON.stringify(appError.details, null, 2),
-    );
-  }
-  process.exitCode = 1;
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error: unknown) => {
+    const appError =
+      error instanceof AppError
+        ? error
+        : new AppError("UNEXPECTED", error instanceof Error ? error.message : String(error));
+    console.error(`\n[${appError.code}] ${appError.message}`);
+    if (appError.details !== undefined) {
+      console.error(
+        typeof appError.details === "string"
+          ? appError.details
+          : JSON.stringify(appError.details, null, 2),
+      );
+    }
+    process.exitCode = 1;
+  });
+}
