@@ -12,6 +12,8 @@ import { createWriteStream } from "node:fs";
 import {
   access,
   appendFile,
+  copyFile,
+  link,
   mkdir,
   open,
   readFile,
@@ -34,6 +36,7 @@ const HOMEPAGES_PATH = path.join(SCRIPT_DIR, "homepages.json");
 const AUTOMATION_CONFIG_PATH = path.join(SCRIPT_DIR, "config.json");
 const VIDEOS_DIR = path.join(SCRIPT_DIR, "videos");
 const PUBLISHED_PATH = path.join(VIDEOS_DIR, "published.json");
+const SOURCE_RESOURCE_CACHE_PATH = path.join(VIDEOS_DIR, "source-cache.json");
 const PUBLISH_STATE_PATH = process.env.PINCHTAB_PUBLISH_STATE_PATH
   ? path.resolve(process.env.PINCHTAB_PUBLISH_STATE_PATH)
   : path.join(VIDEOS_DIR, "publish-state.json");
@@ -52,7 +55,7 @@ const FACEBOOK_AUTH_TIMEOUT_MS = 120_000;
 const FACEBOOK_HUMAN_VERIFICATION_POLL_MS = 3_000;
 const FACEBOOK_HUMAN_VERIFICATION_TIMEOUT_MS = 60_000;
 const FACEBOOK_HUMAN_VERIFICATION_LOG_INTERVAL_MS = 30_000;
-const PROFILE_START_TIMEOUT_MS = 180_000;
+const PROFILE_START_TIMEOUT_MS = 90_000;
 const PERSISTED_INSTANCE_PROBE_TIMEOUT_MS = 12_000;
 const BIGSPY_DETAIL_TIMEOUT_MS = 180_000;
 const BIGSPY_RESULT_TIMEOUT_MS = 120_000;
@@ -115,6 +118,18 @@ interface DownloadedCreative {
   detailUrl?: string;
 }
 
+interface CachedSourceResource {
+  selection: DramaSelection;
+  creatives: DownloadedCreative[];
+  cachedAt: string;
+}
+
+interface SourceResourceCacheFile {
+  version: 1;
+  updatedAt: string;
+  items: CachedSourceResource[];
+}
+
 interface FacebookPage {
   id: string;
   name: string;
@@ -174,6 +189,8 @@ interface CliOptions {
   facebookProbeAccount?: string;
   prepareOnly: boolean;
   confirmPublish: boolean;
+  startPinchTab: boolean;
+  externalPinchTab: boolean;
   headed: boolean;
   manualLogin: boolean;
   port: number;
@@ -181,8 +198,6 @@ interface CliOptions {
   maxResultPages: number;
   delayMinMs: number;
   delayMaxMs: number;
-  workerAccount?: string;
-  batchFile?: string;
 }
 
 class AppError extends Error {
@@ -207,14 +222,45 @@ class PinchTabHttpError extends AppError {
   }
 }
 
+let logContext = "";
+
+function setLogContext(value: string | undefined): void {
+  logContext = cleanText(value || "");
+}
+
+function logPrefix(): string {
+  const time = new Date().toLocaleTimeString("zh-CN", {
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    timeZone: "Asia/Shanghai",
+  });
+  return `[${time}]${logContext ? ` {${logContext}}` : ""} `;
+}
+
 function log(message: string): void {
-  const stamp = new Date().toISOString();
-  console.log(`[${stamp}] ${message}`);
+  console.log(`${logPrefix()}${message}`);
 }
 
 function warn(message: string): void {
-  const stamp = new Date().toISOString();
-  console.warn(`[${stamp}] WARN ${message}`);
+  console.warn(`${logPrefix()}WARN ${message}`);
+}
+
+function section(message: string): void {
+  console.log(`\n${logPrefix()}== ${message} ==`);
+}
+
+function debug(message: string): void {
+  if (process.env.PINCHTAB_DEBUG !== "1") return;
+  console.log(`${logPrefix()}DEBUG ${message}`);
+}
+
+function isTransientPageContextError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error || "");
+  return /context canceled|execution context was destroyed|cannot find context|navigating frame was detached|target closed while evaluating/i.test(
+    message,
+  );
 }
 
 function sleep(ms: number): Promise<void> {
@@ -367,6 +413,8 @@ function parseArgs(argv: string[]): CliOptions {
     facebookCheck: false,
     prepareOnly: false,
     confirmPublish: false,
+    startPinchTab: false,
+    externalPinchTab: false,
     headed: true,
     manualLogin: true,
     port: Number(process.env.PINCHTAB_PORT || 9877),
@@ -390,6 +438,8 @@ function parseArgs(argv: string[]): CliOptions {
       options.facebookCheckAccount = cleanText(arg.slice("--facebook-check-account=".length));
     }
     else if (arg === "--prepare-only") options.prepareOnly = true;
+    else if (arg === "--start-pinchtab") options.startPinchTab = true;
+    else if (arg === "--external-pinchtab") options.externalPinchTab = true;
     else if (arg === "--yes" || arg === "--confirm-publish") {
       options.confirmPublish = true;
     } else if (arg === "--headless") options.headed = false;
@@ -412,10 +462,6 @@ function parseArgs(argv: string[]): CliOptions {
       options.delayMinMs = Number(arg.slice(15));
     } else if (arg.startsWith("--delay-max-ms=")) {
       options.delayMaxMs = Number(arg.slice(15));
-    } else if (arg.startsWith("--worker-account=")) {
-      options.workerAccount = cleanText(arg.slice("--worker-account=".length));
-    } else if (arg.startsWith("--batch-file=")) {
-      options.batchFile = path.resolve(arg.slice("--batch-file=".length));
     } else {
       throw new AppError("BAD_ARGUMENT", `未知参数：${arg}`);
     }
@@ -439,12 +485,6 @@ function parseArgs(argv: string[]): CliOptions {
     options.delayMaxMs < options.delayMinMs
   ) {
     throw new AppError("BAD_ARGUMENT", "延迟范围无效");
-  }
-  if (options.workerAccount && !options.batchFile) {
-    throw new AppError("BAD_ARGUMENT", "--worker-account 必须与 --batch-file 同时使用");
-  }
-  if (options.batchFile && !options.workerAccount) {
-    throw new AppError("BAD_ARGUMENT", "--batch-file 必须与 --worker-account 同时使用");
   }
   if (options.facebookCheckAccount !== undefined && !options.facebookCheckAccount) {
     throw new AppError("BAD_ARGUMENT", "--facebook-check-account 必须指定账号");
@@ -471,6 +511,8 @@ function printHelp(): void {
 
 开关:
   --prepare-only       明确只准备素材
+  --start-pinchtab     独立启动并保持 PinchTab 管理服务
+  --external-pinchtab  只复用已运行的 PinchTab，不自动启动
   --yes                允许创建主页、登录 Facebook 并发布（外部副作用）
   --confirm-publish    与 --yes 相同
   --check-config       仅检查配置和 PinchTab 环境
@@ -990,13 +1032,26 @@ class PinchTabApi {
   }
 
   async evaluate<T>(expression: string, awaitPromise = true): Promise<T> {
-    const result = await this.request<Record<string, unknown>>("/evaluate", {
-      body: { expression, awaitPromise },
-      timeoutMs: 45000,
-    });
-    if ("result" in result) return result.result as T;
-    if ("value" in result) return result.value as T;
-    return result as T;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const result = await this.request<Record<string, unknown>>("/evaluate", {
+          body: { expression, awaitPromise },
+          timeoutMs: 45000,
+          retries: 1,
+        });
+        if ("result" in result) return result.result as T;
+        if ("value" in result) return result.value as T;
+        return result as T;
+      } catch (error) {
+        lastError = error;
+        if (!isTransientPageContextError(error) || attempt >= 3) throw error;
+        await sleep(400 * (attempt + 1));
+      }
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new AppError("PINCHTAB_EVALUATE", String(lastError));
   }
 
   async interactiveNodes(): Promise<
@@ -1106,14 +1161,61 @@ class PinchTabApi {
     );
   }
 
-  async clickCenter(selector: string): Promise<void> {
+  async clickCenter(
+    selector: string,
+    stableForMs = 0,
+    verifyClickEvent = false,
+  ): Promise<boolean> {
     await this.evaluate<boolean>(`(() => {
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return false;
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       return true;
     })()`);
-    await sleep(250);
+    if (stableForMs > 0) {
+      const deadline = Date.now() + Math.max(10_000, stableForMs + 5_000);
+      let lastKey = "";
+      let stableSince = 0;
+      while (Date.now() < deadline) {
+        const state = await this.evaluate<{
+          key: string;
+          actionable: boolean;
+        } | null>(`(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return null;
+          const rect = el.getBoundingClientRect();
+          if (rect.width < 2 || rect.height < 2) return null;
+          const x = rect.left + rect.width / 2;
+          const y = rect.top + rect.height / 2;
+          const hit = document.elementFromPoint(x, y);
+          return {
+            key: [Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)].join(':'),
+            actionable: !!hit &&
+              (el === hit || el.contains(hit)) &&
+              !el.disabled &&
+              el.getAttribute('aria-disabled') !== 'true',
+          };
+        })()`).catch(() => null);
+        if (!state?.actionable) {
+          lastKey = "";
+          stableSince = 0;
+        } else if (state.key !== lastKey) {
+          lastKey = state.key;
+          stableSince = Date.now();
+        } else if (Date.now() - stableSince >= stableForMs) {
+          break;
+        }
+        await sleep(200);
+      }
+      if (!lastKey || Date.now() - stableSince < stableForMs) {
+        throw new AppError(
+          "CLICK_TARGET_NOT_STABLE",
+          `点击目标位置或可点击状态未稳定：${selector}`,
+        );
+      }
+    } else {
+      await sleep(250);
+    }
     const point = await this.evaluate<{ x: number; y: number } | null>(`(() => {
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return null;
@@ -1124,11 +1226,99 @@ class PinchTabApi {
     if (!point) {
       throw new AppError("CLICK_POINT_NOT_FOUND", `无法定位可点击区域：${selector}`);
     }
+    if (verifyClickEvent) {
+      await this.evaluate<boolean>(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        window.__pinchtabClickProbe?.abort?.();
+        const controller = new AbortController();
+        const events = [];
+        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+          el.addEventListener(type, (event) => {
+            events.push({ type: event.type, target: event.target === el });
+          }, { capture: true, signal: controller.signal });
+        }
+        window.__pinchtabClickProbe = {
+          events,
+          abort: () => controller.abort(),
+        };
+        return true;
+      })()`);
+    }
     await this.action({ kind: "mouse-move", x: point.x, y: point.y });
     await sleep(80 + randomInt(0, 120));
     await this.action({ kind: "mouse-down", button: "left" });
     await sleep(60 + randomInt(0, 90));
     await this.action({ kind: "mouse-up", button: "left" });
+    if (!verifyClickEvent) return true;
+    await sleep(150);
+    const eventState = await this.evaluate<{
+      events: Array<{ type: string; target: boolean }>;
+    }>(`(() => {
+      const probe = window.__pinchtabClickProbe;
+      const events = Array.isArray(probe?.events) ? [...probe.events] : [];
+      probe?.abort?.();
+      delete window.__pinchtabClickProbe;
+      return { events };
+    })()`).catch(() => ({ events: [] }));
+    if (!eventState.events.some((event) => event.type === "click")) {
+      throw new AppError(
+        "CLICK_EVENT_NOT_RECEIVED",
+        `鼠标事件已发送，但目标按钮未收到 click：${selector}`,
+        eventState.events,
+      );
+    }
+    return true;
+  }
+
+  async evaluateViaCdp<T>(expression: string): Promise<T> {
+    const target = await this.findCdpTargetForCurrentTab();
+    const socket = new WebSocket(String(target.webSocketDebuggerUrl));
+    await new Promise<void>((resolve, reject) => {
+      socket.addEventListener("open", () => resolve(), { once: true });
+      socket.addEventListener("error", () => reject(new Error("CDP WebSocket 连接失败")), {
+        once: true,
+      });
+    });
+    const pending = new Map<
+      number,
+      { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }
+    >();
+    let commandId = 0;
+    socket.addEventListener("message", (event) => {
+      const message = JSON.parse(String(event.data)) as {
+        id?: number;
+        result?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (!message.id) return;
+      const entry = pending.get(message.id);
+      if (!entry) return;
+      pending.delete(message.id);
+      if (message.error) entry.reject(new Error(message.error.message || "CDP 命令失败"));
+      else entry.resolve(message.result || {});
+    });
+    const send = (method: string, params: Record<string, unknown>) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const id = ++commandId;
+        pending.set(id, { resolve, reject });
+        socket.send(JSON.stringify({ id, method, params }));
+      });
+    try {
+      const result = await send("Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+      });
+      const remoteObject = result.result as { value?: T } | undefined;
+      return remoteObject?.value as T;
+    } finally {
+      socket.close();
+      for (const entry of pending.values()) {
+        entry.reject(new Error("CDP 连接已关闭"));
+      }
+      pending.clear();
+    }
   }
 
   async dispatchPointerClick(selector: string): Promise<void> {
@@ -1373,21 +1563,49 @@ class PinchTabApi {
       });
       return;
     }
-    const relativePath = path.relative(SCRIPT_DIR, filePath);
-    const uploadPath =
-      relativePath && !relativePath.startsWith("..") && !path.isAbsolute(relativePath)
-        ? relativePath.split(path.sep).join("/")
-        : filePath;
+    const profileRoot = path.join(RUNTIME_DIR, "profiles");
+    const profileStateUploadDirs = (await readdir(profileRoot, { withFileTypes: true }).catch(() => []))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) =>
+        path.join(profileRoot, entry.name, ".pinchtab-state", "uploads"),
+      );
+    const uploadDirs = [
+      path.join(RUNTIME_DIR, "state", "uploads"),
+      ...profileStateUploadDirs,
+      process.env.APPDATA
+        ? path.join(process.env.APPDATA, "pinchtab", "state", "uploads")
+        : "",
+    ].filter(Boolean);
+    const sourceInfo = await stat(filePath);
+    const sourceExtension = path.extname(fileName);
+    const sourceHash = createHash("sha1")
+      .update(`${path.resolve(filePath)}|${sourceInfo.size}|${sourceInfo.mtimeMs}`)
+      .digest("hex")
+      .slice(0, 10);
+    const stagedName = `staged-upload-${sourceHash}${sourceExtension}`;
+    for (const uploadDir of uploadDirs) {
+      await mkdir(uploadDir, { recursive: true });
+      const stagedPath = path.join(uploadDir, stagedName);
+      if (!(await fileExists(stagedPath))) {
+        await link(filePath, stagedPath).catch(async () => {
+          await copyFile(filePath, stagedPath).catch(() => undefined);
+        });
+      }
+    }
     try {
       await this.request("/upload", {
         body: {
           selector,
-          paths: [uploadPath],
+          paths: [stagedName],
           fileNames: [fileName],
         },
         timeoutMs: 120000,
       });
     } catch (error) {
+      const extension = path.extname(fileName).toLowerCase();
+      if ([".mp4", ".mov", ".webm"].includes(extension)) {
+        throw error;
+      }
       warn(`视频路径上传失败，改用 base64：${(error as Error).message}`);
       const mimeByExtension: Record<string, string> = {
         ".mp4": "video/mp4",
@@ -1415,38 +1633,7 @@ class PinchTabApi {
     if (!files.length) {
       throw new AppError("CDP_FILE_INPUT_EMPTY", "没有可上传到文件输入的文件");
     }
-    const instancePort = Number(new URL(this.baseUrl).port);
-    let target: Record<string, unknown> | undefined;
-    let cdpPort = instancePort + 1;
-    for (let port = instancePort + 1; port <= instancePort + 8 && !target; port++) {
-      try {
-        const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
-          signal: AbortSignal.timeout(1500),
-        });
-        if (!response.ok) continue;
-        const targets = (await response.json()) as Array<Record<string, unknown>>;
-        const currentTab = await this.request<{ tabId?: string }>("/url", {
-          timeoutMs: 5000,
-          retries: 0,
-        }).catch(() => ({}));
-        target =
-          targets.find((item) => item.id === currentTab.tabId) ||
-          targets.find(
-            (item) =>
-              item.type === "page" &&
-              /facebook\.com/i.test(String(item.url || "")),
-          );
-        if (target) cdpPort = port;
-      } catch {
-        // Try the next adjacent Chrome debugging port.
-      }
-    }
-    if (!target?.webSocketDebuggerUrl) {
-      throw new AppError(
-        "CDP_TARGET_NOT_FOUND",
-        `找不到 Chrome 上传目标，实例端口 ${instancePort}`,
-      );
-    }
+    const target = await this.findCdpTargetForCurrentTab();
 
     const socket = new WebSocket(String(target.webSocketDebuggerUrl));
     const pending = new Map<
@@ -1514,6 +1701,410 @@ class PinchTabApi {
     );
   }
 
+  async setFileInputFilesViaCdpDom(
+    filePaths: string | string[],
+  ): Promise<boolean> {
+    const files = Array.isArray(filePaths) ? filePaths : [filePaths];
+    if (!files.length) return false;
+    const target = await this.findCdpTargetForCurrentTab();
+    const socket = new WebSocket(String(target.webSocketDebuggerUrl));
+    await new Promise<void>((resolve, reject) => {
+      socket.addEventListener("open", () => resolve(), { once: true });
+      socket.addEventListener("error", () => reject(new Error("CDP WebSocket 连接失败")), {
+        once: true,
+      });
+    });
+    const pending = new Map<
+      number,
+      { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }
+    >();
+    let commandId = 0;
+    socket.addEventListener("message", (event) => {
+      const message = JSON.parse(String(event.data)) as {
+        id?: number;
+        result?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (!message.id) return;
+      const entry = pending.get(message.id);
+      if (!entry) return;
+      pending.delete(message.id);
+      if (message.error) entry.reject(new Error(message.error.message || "CDP 命令失败"));
+      else entry.resolve(message.result || {});
+    });
+    const send = (method: string, params: Record<string, unknown> = {}) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const id = ++commandId;
+        pending.set(id, { resolve, reject });
+        socket.send(JSON.stringify({ id, method, params }));
+      });
+    try {
+      await send("DOM.enable");
+      const acceptFor = (node: Record<string, unknown>) => {
+        const attributes = Array.isArray(node.attributes)
+          ? (node.attributes as string[])
+          : [];
+        for (let index = 0; index < attributes.length; index += 2) {
+          if (attributes[index] === "accept") return String(attributes[index + 1] || "");
+        }
+        return "";
+      };
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const documentResult = await send("DOM.getFlattenedDocument", {
+          depth: -1,
+          pierce: true,
+        });
+        const nodes = Array.isArray(documentResult.nodes)
+          ? (documentResult.nodes as Array<Record<string, unknown>>)
+          : [];
+        const fileInputs = nodes.filter((node) => {
+          if (String(node.nodeName || "") !== "INPUT") return false;
+          const attributes = Array.isArray(node.attributes)
+            ? (node.attributes as string[])
+            : [];
+          for (let index = 0; index < attributes.length; index += 2) {
+            if (
+              attributes[index] === "type" &&
+              String(attributes[index + 1] || "").toLocaleLowerCase() === "file"
+            ) {
+              return true;
+            }
+          }
+          return false;
+        });
+        const videoInputs = fileInputs.filter((node) =>
+          /video|mp4|quicktime|webm/i.test(acceptFor(node)),
+        );
+        const input = videoInputs[videoInputs.length - 1] || fileInputs[fileInputs.length - 1];
+        const backendNodeId = Number(input?.backendNodeId || 0);
+        if (backendNodeId) {
+          await send("DOM.setFileInputFiles", { files, backendNodeId });
+          debug(`通过 CDP DOM 设置隐藏文件输入：${path.basename(files[0])}`);
+          return true;
+        }
+        await sleep(500);
+      }
+      return false;
+    } finally {
+      socket.close();
+      for (const entry of pending.values()) {
+        entry.reject(new Error("CDP 连接已关闭"));
+      }
+      pending.clear();
+    }
+  }
+
+  private async findCdpTargetForCurrentTab(): Promise<Record<string, unknown>> {
+    const currentTab = this.tabId
+      ? { tabId: this.tabId }
+      : await this.request<{ tabId?: string }>("/url", {
+          timeoutMs: 5_000,
+          retries: 0,
+        }).catch(() => ({}));
+    const currentUrl = await this.url().catch(() => "");
+    const instancePort = Number(new URL(this.baseUrl).port);
+    const likelyPorts = Array.from({ length: 8 }, (_, index) => instancePort + index);
+    const remainingPorts = Array.from({ length: 100 }, (_, index) => 9878 + index)
+      .filter((port) => !likelyPorts.includes(port));
+    const findInTargets = (targets: Array<Record<string, unknown>>) => {
+      const exact = currentTab.tabId
+        ? targets.find((item) => item.id === currentTab.tabId)
+        : undefined;
+      const matchingUrl = currentUrl
+        ? targets.find(
+            (item) => item.type === "page" && item.url === currentUrl,
+          )
+        : undefined;
+      const businessPage = targets.find(
+        (item) =>
+          item.type === "page" &&
+          /business\.facebook\.com/i.test(String(item.url || "")),
+      );
+      const facebookPage = targets.find(
+        (item) =>
+          item.type === "page" &&
+          /facebook\.com/i.test(String(item.url || "")),
+      );
+      return exact || matchingUrl || businessPage || facebookPage;
+    };
+    const readTargets = async (port: number) => {
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
+          signal: AbortSignal.timeout(1_500),
+        });
+        if (!response.ok) return [];
+        return (await response.json()) as Array<Record<string, unknown>>;
+      } catch {
+        return [] as Array<Record<string, unknown>>;
+      }
+    };
+
+    for (const port of likelyPorts) {
+      const target = findInTargets(await readTargets(port));
+      if (target?.webSocketDebuggerUrl) {
+        debug(`使用 Chrome CDP 端口：${port}`);
+        return target;
+      }
+    }
+    for (let start = 0; start < remainingPorts.length; start += 16) {
+      const ports = remainingPorts.slice(start, start + 16);
+      const results = await Promise.all(ports.map(readTargets));
+      const target = findInTargets(results.flat());
+      if (target?.webSocketDebuggerUrl) {
+        debug(
+          `使用 Chrome CDP 端口：${ports.find((port) => {
+            return results[ports.indexOf(port)]?.some(
+              (item) => item.webSocketDebuggerUrl === target.webSocketDebuggerUrl,
+            );
+          })}`,
+        );
+        return target;
+      }
+    }
+    throw new AppError(
+      "CDP_TARGET_NOT_FOUND",
+      `找不到当前标签页的 Chrome CDP 目标：${currentUrl || "unknown"}`,
+    );
+  }
+
+  async setFileInputFilesViaNativeChooser(
+    buttonSelector: string,
+    filePaths: string | string[],
+  ): Promise<void> {
+    const files = Array.isArray(filePaths) ? filePaths : [filePaths];
+    if (files.length !== 1) {
+      throw new AppError(
+        "CDP_NATIVE_CHOOSER_SINGLE_FILE_ONLY",
+        "原生文件选择器当前只支持一次选择一个视频",
+      );
+    }
+    const target = await this.findCdpTargetForCurrentTab();
+    const socket = new WebSocket(String(target.webSocketDebuggerUrl));
+    await new Promise<void>((resolve, reject) => {
+      socket.addEventListener("open", () => resolve(), { once: true });
+      socket.addEventListener("error", () => reject(new Error("CDP WebSocket 连接失败")), {
+        once: true,
+      });
+    });
+
+    const pending = new Map<
+      number,
+      { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }
+    >();
+    let commandId = 0;
+    let resolveChooser: ((value: Record<string, unknown>) => void) | undefined;
+    const chooserOpened = new Promise<Record<string, unknown>>((resolve) => {
+      resolveChooser = resolve;
+    });
+    socket.addEventListener("message", (event) => {
+      const message = JSON.parse(String(event.data)) as {
+        id?: number;
+        method?: string;
+        params?: Record<string, unknown>;
+        result?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (!message.id) {
+        if (message.method === "Page.fileChooserOpened") {
+          resolveChooser?.(message.params || {});
+        }
+        return;
+      }
+      const entry = pending.get(message.id);
+      if (!entry) return;
+      pending.delete(message.id);
+      if (message.error) entry.reject(new Error(message.error.message || "CDP 命令失败"));
+      else entry.resolve(message.result || {});
+    });
+    const send = (method: string, params: Record<string, unknown> = {}) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const id = ++commandId;
+        pending.set(id, { resolve, reject });
+        socket.send(JSON.stringify({ id, method, params }));
+      });
+
+    try {
+      await send("Page.enable");
+      await send("Page.bringToFront");
+      await send("DOM.enable");
+      await send("Page.setInterceptFileChooserDialog", { enabled: true });
+      const pointResult = await send("Runtime.evaluate", {
+        expression: `(() => {
+          const button = document.querySelector(${JSON.stringify(buttonSelector)});
+          if (!button) return null;
+          button.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          let rect = button.getBoundingClientRect();
+          const desiredTop = Math.min(620, innerHeight - 120);
+          const delta = rect.top - desiredTop;
+          if (Math.abs(delta) > 20) {
+            let scroller = button.parentElement;
+            while (scroller && scroller !== document.body) {
+              if (scroller.scrollHeight > scroller.clientHeight + 20) {
+                scroller.scrollTop += delta;
+                break;
+              }
+              scroller = scroller.parentElement;
+            }
+            if (!scroller || scroller === document.body) {
+              window.scrollBy({ top: delta, behavior: 'instant' });
+            }
+            rect = button.getBoundingClientRect();
+          }
+          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+        })()`,
+        returnByValue: true,
+      });
+      const point = (pointResult.result as { value?: { x?: number; y?: number } } | undefined)
+        ?.value;
+      if (typeof point?.x !== "number" || typeof point?.y !== "number") {
+        throw new AppError("CDP_NATIVE_CHOOSER_BUTTON_NOT_FOUND", "找不到 Add Video 按钮");
+      }
+      for (const event of [
+        { type: "mouseMoved", x: point.x, y: point.y },
+        { type: "mousePressed", x: point.x, y: point.y, button: "left", clickCount: 1 },
+        { type: "mouseReleased", x: point.x, y: point.y, button: "left", clickCount: 1 },
+      ]) {
+        await send("Input.dispatchMouseEvent", event);
+      }
+      let chooser: Record<string, unknown> | undefined;
+      try {
+        chooser = await Promise.race([
+          chooserOpened,
+          new Promise<Record<string, unknown>>((_, reject) =>
+            setTimeout(() => reject(new Error("mouse chooser timeout")), 5_000),
+          ),
+        ]);
+      } catch {
+        await send("Runtime.evaluate", {
+          expression: `(() => {
+            const button = document.querySelector(${JSON.stringify(buttonSelector)});
+            if (!button) return false;
+            button.focus();
+            return true;
+          })()`,
+          returnByValue: true,
+        });
+        for (const type of ["keyDown", "keyUp"]) {
+          await send("Input.dispatchKeyEvent", {
+            type,
+            key: "Enter",
+            code: "Enter",
+            windowsVirtualKeyCode: 13,
+            nativeVirtualKeyCode: 13,
+          });
+        }
+        try {
+          chooser = await Promise.race([
+            chooserOpened,
+            new Promise<Record<string, unknown>>((_, reject) =>
+              setTimeout(() => reject(new Error("keyboard chooser timeout")), 10_000),
+            ),
+          ]);
+        } catch {
+          await send("Runtime.evaluate", {
+            expression: `(() => {
+              const button = document.querySelector(${JSON.stringify(buttonSelector)});
+              if (!button) return false;
+              button.focus();
+              return true;
+            })()`,
+            returnByValue: true,
+          });
+          const inputResult = await send("Runtime.evaluate", {
+            expression: `[...document.querySelectorAll('input[type="file"]')]
+              .find((el) => /video/i.test(el.getAttribute('accept') || '')) ||
+              document.querySelector('input[type="file"]')`,
+            returnByValue: false,
+          });
+          const resultObject = inputResult.result as { objectId?: string } | undefined;
+          if (resultObject?.objectId) {
+            await send("DOM.setFileInputFiles", {
+              files,
+              objectId: resultObject.objectId,
+            });
+          } else {
+            for (const type of ["keyDown", "keyUp"]) {
+              await send("Input.dispatchKeyEvent", {
+                type,
+                key: "Escape",
+                code: "Escape",
+                windowsVirtualKeyCode: 27,
+                nativeVirtualKeyCode: 27,
+              }).catch(() => undefined);
+            }
+            throw new AppError(
+              "CDP_FILE_CHOOSER_NOT_OPENED",
+              `Add Video 未打开文件选择器，也未暴露文件输入框：${path.basename(files[0])}`,
+            );
+          }
+        }
+      }
+      if (chooser) {
+        const backendNodeId = Number(chooser.backendNodeId || 0);
+        if (!backendNodeId) {
+          throw new AppError("CDP_NATIVE_CHOOSER_NODE_MISSING", "文件选择器未返回节点");
+        }
+        await send("DOM.setFileInputFiles", { files, backendNodeId });
+      }
+      await send("Page.setInterceptFileChooserDialog", { enabled: false });
+      debug(`跨主页 Reel 已选择视频：${path.basename(files[0])}`);
+    } finally {
+      await send("Page.setInterceptFileChooserDialog", { enabled: false }).catch(
+        () => undefined,
+      );
+      socket.close();
+      for (const entry of pending.values()) {
+        entry.reject(new Error("CDP 连接已关闭"));
+      }
+      pending.clear();
+    }
+  }
+
+  async insertTextViaCdp(text: string): Promise<void> {
+    const target = await this.findCdpTargetForCurrentTab();
+    const socket = new WebSocket(String(target.webSocketDebuggerUrl));
+    await new Promise<void>((resolve, reject) => {
+      socket.addEventListener("open", () => resolve(), { once: true });
+      socket.addEventListener("error", () => reject(new Error("CDP WebSocket 连接失败")), {
+        once: true,
+      });
+    });
+    const pending = new Map<
+      number,
+      { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }
+    >();
+    let commandId = 0;
+    socket.addEventListener("message", (event) => {
+      const message = JSON.parse(String(event.data)) as {
+        id?: number;
+        result?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (!message.id) return;
+      const entry = pending.get(message.id);
+      if (!entry) return;
+      pending.delete(message.id);
+      if (message.error) entry.reject(new Error(message.error.message || "CDP 命令失败"));
+      else entry.resolve(message.result || {});
+    });
+    const send = (method: string, params: Record<string, unknown> = {}) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const id = ++commandId;
+        pending.set(id, { resolve, reject });
+        socket.send(JSON.stringify({ id, method, params }));
+      });
+    try {
+      await send("Input.insertText", { text });
+    } finally {
+      socket.close();
+      for (const entry of pending.values()) {
+        entry.reject(new Error("CDP 连接已关闭"));
+      }
+      pending.clear();
+    }
+  }
+
   async download(url: string, filePath: string): Promise<void> {
     await mkdir(path.dirname(filePath), { recursive: true });
     const temporary = `${filePath}.part`;
@@ -1528,7 +2119,7 @@ class PinchTabApi {
         } else {
           offset = (await stat(temporary)).size;
         }
-        log(`发现临时视频文件，从 ${(offset / 1024 / 1024).toFixed(1)} MB 处续传`);
+        debug(`发现临时视频文件，从 ${(offset / 1024 / 1024).toFixed(1)} MB 处续传`);
       } catch {
         offset = 0;
         if (await fileExists(temporary)) {
@@ -1629,8 +2220,14 @@ class PinchTabRuntime {
     let manager = new PinchTabApi(baseUrl, this.token, "facebook-publisher");
     if (await this.isHealthy(manager)) {
       this.manager = manager;
-      log(`复用已运行的 PinchTab 管理服务：${baseUrl}`);
+      debug(`复用已运行的 PinchTab 管理服务：${baseUrl}`);
       return manager;
+    }
+    if (this.options.externalPinchTab) {
+      throw new AppError(
+        "PINCHTAB_NOT_RUNNING",
+        `PinchTab 管理服务未运行：${baseUrl}。请先执行 npm run start`,
+      );
     }
 
     const chromeBinary = discoverChromeBinary();
@@ -1703,6 +2300,9 @@ class ProfileManager {
   readonly manager: PinchTabApi;
   readonly token: string;
   readonly options: CliOptions;
+  private activeProfileId?: string;
+  private readonly profileApis = new Map<string, PinchTabApi>();
+  private readonly authenticatedProfiles = new Set<string>();
 
   constructor(manager: PinchTabApi, token: string, options: CliOptions) {
     this.manager = manager;
@@ -1750,6 +2350,28 @@ class ProfileManager {
     await this.saveInstanceRegistry(registry);
   }
 
+  private async isProfileInstanceUsable(
+    api: PinchTabApi,
+    allowEmptyTabs = false,
+  ): Promise<boolean> {
+    try {
+      const health = await api.health();
+      if (health.status !== "ok") return false;
+      if (allowEmptyTabs) return true;
+      const tabs = await api.request<Array<Record<string, unknown>>>("/tabs", {
+        timeoutMs: 5_000,
+        retries: 0,
+      });
+      const page = tabs.find((tab) => tab.type === "page" && typeof tab.id === "string");
+      if (!page?.id) return false;
+      const tabApi = api.withTab(String(page.id));
+      const state = await tabApi.evaluate<string>("document.readyState");
+      return state === "interactive" || state === "complete";
+    } catch {
+      return false;
+    }
+  }
+
   private async reusePersistedInstance(
     profile: ProfileSummary,
   ): Promise<PinchTabApi | undefined> {
@@ -1761,13 +2383,12 @@ class ProfileManager {
       cleanText(persisted.url) || `http://127.0.0.1:${persisted.port}`;
     const api = new PinchTabApi(instanceUrl, this.token, `profile-${profile.id}`);
 
-    log(`探测已登记的 profile 实例：${profile.name} (${persisted.port})`);
+    debug(`探测已登记的 profile 实例：${profile.name} (${persisted.port})`);
     const deadline = Date.now() + PERSISTED_INSTANCE_PROBE_TIMEOUT_MS;
     while (Date.now() < deadline) {
       try {
-        const health = await api.health();
-        if (health.status === "ok") {
-          log(`复用已登记的 profile 实例：${profile.name} (${persisted.port})`);
+        if (await this.isProfileInstanceUsable(api)) {
+          debug(`复用已登记的 profile 实例：${profile.name} (${persisted.port})`);
           return api;
         }
       } catch (error) {
@@ -1776,7 +2397,7 @@ class ProfileManager {
       }
       await sleep(1000);
     }
-    warn(`已登记的 profile 实例不可用，清理登记：${profile.name} (${persisted.port})`);
+    debug(`已登记的 profile 实例不可用，清理登记：${profile.name} (${persisted.port})`);
     await this.forgetInstance(profile.id);
     return undefined;
   }
@@ -1804,7 +2425,138 @@ class ProfileManager {
     return { ...created, name: created.name || name };
   }
 
+  private async terminateExistingProfileChrome(
+    profile: ProfileSummary,
+    profileDir: string,
+  ): Promise<void> {
+    if (process.platform !== "win32") return;
+    const powershell = path.join(
+      process.env.SystemRoot || "C:\\Windows",
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe",
+    );
+    const escapedDir = profileDir.replace(/'/g, "''");
+    let output = "";
+    try {
+      output = execFileSync(
+        powershell,
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "Get-CimInstance Win32_Process -Filter \"Name = 'chrome.exe'\" | " +
+            `Where-Object { $_.CommandLine -like '*--user-data-dir=${escapedDir}*' -and ` +
+            "$_.CommandLine -notmatch '--type=' } | " +
+            "Select-Object -ExpandProperty ProcessId | ConvertTo-Json -Compress",
+        ],
+        { encoding: "utf8", windowsHide: true, timeout: 15_000 },
+      ).trim();
+    } catch (error) {
+      debug(
+        `无法扫描 profile ${profile.name} 的残留 Chrome，继续清理锁文件：${
+          (error as Error).message
+        }`,
+      );
+    }
+    const processIds = [...new Set((output.match(/\d+/g) || []).map(Number))].filter(
+      (pid) => Number.isInteger(pid) && pid > 4,
+    );
+    if (processIds.length > 0) {
+      warn(
+        `清理 profile ${profile.name} 的残留 Chrome：${processIds.join(" / ")}`,
+      );
+    }
+    for (const pid of processIds) {
+      try {
+        execFileSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+          timeout: 15_000,
+        });
+      } catch {
+        // The process may already have exited.
+      }
+    }
+    for (const name of [
+      "SingletonLock",
+      "SingletonCookie",
+      "SingletonSocket",
+      "DevToolsActivePort",
+    ]) {
+      await unlink(path.join(profileDir, name)).catch(() => undefined);
+    }
+    if (processIds.length > 0) await sleep(500);
+  }
+
+  private async stopExistingInstanceByName(name: string): Promise<void> {
+    const instances = await this.manager
+      .request<Array<Record<string, unknown>>>("/instances", {
+        timeoutMs: 10_000,
+        retries: 0,
+      })
+      .catch(() => []);
+    const existing = instances.find(
+      (instance) =>
+        cleanText(instance.name) === name ||
+        cleanText(instance.profileName) === name,
+    );
+    const instanceId = cleanText(existing?.id);
+    if (!instanceId) return;
+    warn(`停止同名旧 profile 实例：${name} (${instanceId})`);
+    await this.manager
+      .request(`/instances/${encodeURIComponent(instanceId)}/stop`, {
+        body: {},
+        timeoutMs: 30_000,
+        retries: 0,
+      })
+      .catch(() => undefined);
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const current = await this.manager
+        .request<Array<Record<string, unknown>>>("/instances", {
+          timeoutMs: 5_000,
+          retries: 0,
+        })
+        .catch(() => []);
+      if (
+        !current.some(
+          (instance) =>
+            cleanText(instance.name) === name ||
+            cleanText(instance.profileName) === name,
+        )
+      ) {
+        return;
+      }
+      await sleep(500);
+    }
+  }
+
   async startProfile(profile: ProfileSummary): Promise<PinchTabApi> {
+    const cached = this.profileApis.get(profile.id);
+    if (cached && await this.isProfileInstanceUsable(cached, true)) {
+      return cached;
+    }
+    this.profileApis.delete(profile.id);
+    if (this.activeProfileId && this.activeProfileId !== profile.id) {
+      throw new AppError(
+        "PROFILE_SEQUENTIAL_BARRIER",
+        `上一个 profile 尚未关闭，禁止启动下一个账号：${this.activeProfileId} -> ${profile.id}`,
+      );
+    }
+    this.activeProfileId = profile.id;
+    try {
+      const api = await this.startProfileUnlocked(profile);
+      this.profileApis.set(profile.id, api);
+      return api;
+    } catch (error) {
+      this.activeProfileId = undefined;
+      throw error;
+    }
+  }
+
+  private async startProfileUnlocked(profile: ProfileSummary): Promise<PinchTabApi> {
     const persistedApi = await this.reusePersistedInstance(profile);
     if (persistedApi) return persistedApi;
 
@@ -1812,7 +2564,7 @@ class ProfileManager {
     const existing = await this.manager
       .request<InstanceSummary>(`/profiles/${encodeURIComponent(profile.id)}/instance`)
       .catch(() => undefined);
-    if (existing?.port && !["stopped", "error"].includes(String(existing.status || ""))) {
+    if (existing?.port && !["stopped", "error", "exited"].includes(String(existing.status || ""))) {
       instance = existing;
     } else {
       try {
@@ -1842,16 +2594,22 @@ class ProfileManager {
 
     const deadline = Date.now() + PROFILE_START_TIMEOUT_MS;
     while (Date.now() < deadline) {
-      try {
-        const health = await api.health();
-        if (health.status === "ok") {
-          if (existing?.port && String(existing.port) === String(instance.port)) {
-            log(`复用运行中的 profile 实例：${profile.name} (${instance.port})`);
-          }
-          return api;
-        }
-      } catch {
-        // Still starting.
+      if (await this.isProfileInstanceUsable(api, true)) {
+        log(`profile 浏览器已就绪：${profile.name}`);
+        return api;
+      }
+      const state = await this.manager
+        .request<InstanceSummary>(`/profiles/${encodeURIComponent(profile.id)}/instance`, {
+          timeoutMs: 5_000,
+          retries: 0,
+        })
+        .catch(() => undefined);
+      const status = String(state?.status || "").toLocaleLowerCase();
+      if (["error", "exited", "stopped"].includes(status)) {
+        throw new AppError(
+          "PROFILE_BROWSER_EXITED",
+          `profile ${profile.name} 浏览器在就绪前退出（${status}）`,
+        );
       }
       await sleep(750);
     }
@@ -1863,6 +2621,26 @@ class ProfileManager {
   }
 
   async stopProfile(profile: ProfileSummary): Promise<boolean> {
+    try {
+      return await this.stopProfileInstance(profile);
+    } finally {
+      this.profileApis.delete(profile.id);
+      this.authenticatedProfiles.delete(profile.id);
+      if (this.activeProfileId === profile.id) {
+        this.activeProfileId = undefined;
+      }
+    }
+  }
+
+  markFacebookAuthenticated(profileId: string): void {
+    this.authenticatedProfiles.add(profileId);
+  }
+
+  isFacebookAuthenticated(profileId: string): boolean {
+    return this.authenticatedProfiles.has(profileId);
+  }
+
+  private async stopProfileInstance(profile: ProfileSummary): Promise<boolean> {
     let stopRequested = false;
     let lastError: unknown;
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -1879,6 +2657,10 @@ class ProfileManager {
         break;
       } catch (error) {
         lastError = error;
+        if (error instanceof PinchTabHttpError && error.status === 404) {
+          await this.forgetInstance(profile.id);
+          return true;
+        }
         warn(
           `停止 profile ${profile.id} 请求失败（${attempt}/2）：${(error as Error).message}`,
         );
@@ -2328,11 +3110,11 @@ async function ensureWangLogin(api: PinchTabApi, credentials: WangAccount, optio
   await api.waitForText("任务中心", 30000);
 
   if (!(await isVisibleLoginLink(api))) {
-    log("王牌智媒已登录");
+    debug("王牌智媒已登录");
     return;
   }
 
-  log("王牌智媒未登录，开始密码登录");
+  debug("王牌智媒未登录，开始密码登录");
   const loginButton = await findVisibleClickableByText(api, ["登录"]);
   if (!loginButton) {
     throw new AppError("WANG_LOGIN_BUTTON_NOT_FOUND", "王牌智媒页面找不到登录按钮");
@@ -2374,7 +3156,7 @@ async function ensureWangLogin(api: PinchTabApi, credentials: WangAccount, optio
     45000,
     "王牌智媒登录完成",
   );
-  log("王牌智媒登录成功");
+  debug("王牌智媒登录成功");
 }
 
 async function clickEnglishFilter(api: PinchTabApi): Promise<void> {
@@ -2388,7 +3170,7 @@ async function clickEnglishFilter(api: PinchTabApi): Promise<void> {
       return cards.length >= 6 && languages.length >= 6 && languages.every((lang) => lang === '英语');
     })()`;
   if (await api.evaluate<boolean>(filterCondition).catch(() => false)) {
-    log("英语短剧分类已选中");
+    debug("英语短剧分类已选中");
     return;
   }
   await api.waitForExpression(
@@ -2529,8 +3311,11 @@ async function selectUnpublishedDramas(
   published: string[],
   options: CliOptions,
   count: number,
+  excludedTitles: string[] = [],
 ): Promise<DramaSelection[]> {
-  const publishedKeys = new Set(published.map(normalizedTitle));
+  const publishedKeys = new Set(
+    [...published, ...excludedTitles].map(normalizedTitle),
+  );
   const selectedKeys = new Set<string>();
   const selected: DramaSelection[] = [];
 
@@ -2558,7 +3343,7 @@ async function selectUnpublishedDramas(
       const titleKey = normalizedTitle(card.title);
       if (!titleKey || publishedKeys.has(titleKey) || selectedKeys.has(titleKey)) continue;
 
-      log(`发现未发布短剧：${card.title}`);
+      debug(`发现未发布短剧：${card.title}`);
       const cardPromotionSelector = await api.evaluate<string | null>(`(() => {
         ${cssPathFunction()}
         const card = [...document.querySelectorAll('.lv8cf8m > .lswqcl8')]
@@ -2634,7 +3419,7 @@ async function selectUnpublishedDramas(
     }
 
     if (selected.length >= count) break;
-    log(`王牌智媒第 ${page} 页已采集完毕，尝试下一页`);
+    debug(`王牌智媒第 ${page} 页已采集完毕，尝试下一页`);
     if (!(await clickNextDramaPage(api))) {
       throw new AppError(
         "ALL_DRAMAS_PUBLISHED",
@@ -2658,21 +3443,29 @@ async function ensureBigSpyLogin(
   credentials: WangAccount,
   options: CliOptions,
 ): Promise<void> {
-  await api.navigate("https://app.bigspy.com/zh/login");
+  await api.navigate(BIGSPY_AD_LIBRARY_URL);
   await api.waitForExpression(
     `document.readyState === 'complete' && (
       !!document.querySelector('#email') ||
-      !!document.querySelector('a[href*="/adspy/"]')
+      !!document.querySelector('input[placeholder="搜索 广告文案/广告主名称/包名/开发者名称/投放主页"]')
     )`,
     FACEBOOK_AUTH_TIMEOUT_MS,
-    "BigSpy 登录页",
+    "BigSpy 广告库或登录页",
   );
 
-  const needsLogin = await api.evaluate<boolean>(`!!document.querySelector('#email')`);
+  let needsLogin = await api.evaluate<boolean>(`!!document.querySelector('#email')`);
   if (!needsLogin) {
-    log("BigSpy 已登录");
+    debug("BigSpy 已登录");
   } else {
-    log("BigSpy 未登录，开始登录");
+    if (!(await api.url()).includes("/login")) {
+      await api.navigate("https://app.bigspy.com/zh/login");
+      await api.waitForExpression(
+        `document.readyState === 'complete' && !!document.querySelector('#email')`,
+        FACEBOOK_AUTH_TIMEOUT_MS,
+        "BigSpy 登录页",
+      );
+    }
+    debug("BigSpy 未登录，开始登录");
     await api.fill("#email", credentials.account);
     await api.fill("#password", credentials.password);
     await jitter(options, 0.5);
@@ -2686,7 +3479,7 @@ async function ensureBigSpyLogin(
       `!location.pathname.includes('/login') && !document.querySelector('#password')`,
       60000,
     );
-    log("BigSpy 登录成功");
+    debug("BigSpy 登录成功");
   }
 
   if (!(await api.url()).includes("/adspy/")) {
@@ -2723,7 +3516,7 @@ async function applyBigSpyFilters(
     await clickVisibleText(api, ["工具"]).catch(() => undefined);
   }
   await api.check("#is_theater").catch(() => {
-    warn("BigSpy 当前布局未显示独立短剧复选框，继续进行关键词搜索");
+    debug("BigSpy 当前布局未显示独立短剧复选框，继续进行关键词搜索");
   });
   // Move the pointer away so a hover tooltip cannot cover the search input.
   await api.action({ kind: "mouse-move", x: 1100, y: 680 }).catch(() => undefined);
@@ -2754,7 +3547,7 @@ async function applyBigSpyFilters(
       await api.focusControl(selector);
       await api.typeFocused(title, selector);
     } catch {
-      warn("BigSpy 搜索框禁止指针聚焦，改用原生输入事件写入关键词");
+      debug("BigSpy 搜索框禁止指针聚焦，改用原生输入事件写入关键词");
       await api.setInputValue(selector, title);
     }
   }
@@ -2814,7 +3607,7 @@ async function applyBigSpyFilters(
     // Try the same form at the DOM level below.
   }
   if (!searchSubmitted) {
-    warn("BigSpy 搜索按钮被浮层锁定，改为触发按钮自身的点击事件");
+    debug("BigSpy 搜索按钮被浮层锁定，改为触发按钮自身的点击事件");
     const clicked = await api.evaluate<boolean>(`(() => {
       const clean = (s) => (s || '').replace(/\\s+/g, '').toLowerCase();
       const button = [...document.querySelectorAll('button')].find((el) => {
@@ -2848,12 +3641,11 @@ async function applyBigSpyFilters(
   );
   const quotaExhausted = (await api.bodyText()).includes("今日搜索次数已用完");
   if (quotaExhausted) {
-    warn("BigSpy 今日搜索次数已用完，关闭提示并使用当前第一页结果");
+    warn(`BigSpy 今日搜索次数已用完，跳过素材下载：${title}`);
     await dismissTopLevelPopup(api);
-    await api.waitForExpression(
-      `document.querySelectorAll('[data-testid="ad-list-grid"] article').length > 0`,
-      BIGSPY_RESULT_TIMEOUT_MS,
-      "BigSpy 当前第一页结果",
+    throw new AppError(
+      "BIGSPY_DAILY_SEARCH_LIMIT",
+      `BigSpy 今日搜索次数已用完，跳过短剧“${title}”`,
     );
   }
   await api.waitForExpression(
@@ -2863,7 +3655,7 @@ async function applyBigSpyFilters(
   ).catch(() => {
     if (!quotaExhausted) throw new Error("BigSpy 搜索结果未包含目标短剧");
   });
-  return quotaExhausted;
+  return false;
 }
 
 interface BigSpyCard {
@@ -2984,7 +3776,7 @@ async function findHighestPopularityCreative(
     const fingerprint = await resultPageFingerprint(api);
     if (fingerprint === previousFingerprint) break;
     previousFingerprint = fingerprint;
-    log(`BigSpy 搜索结果第 ${page} 页：${cards.length} 条匹配，当前最高人气 ${best?.card.popularityText || "未找到"}`);
+    debug(`BigSpy 搜索结果第 ${page} 页：${cards.length} 条匹配，当前最高人气 ${best?.card.popularityText || "未找到"}`);
     if (page >= options.maxResultPages) break;
     if (!(await clickResultsPageButton(api, "next"))) break;
     await jitter(options, 0.7);
@@ -3002,7 +3794,7 @@ async function findHighestPopularityCreative(
     if (!(await clickResultsPageButton(api, "prev"))) break;
     await jitter(options, 0.5);
   }
-  log(`已选择人气最高素材：人气值 ${best.card.popularityText}`);
+  debug(`已选择人气最高素材：人气值 ${best.card.popularityText}`);
   return best;
 }
 
@@ -3037,7 +3829,7 @@ async function openBigSpyCreative(
         texts: matches.slice(0, 3).map((item) => normalize(item.innerText).slice(0, 160)),
       };
     })()`);
-    log(`BigSpy 目标卡片：${JSON.stringify(details)}`);
+    debug(`BigSpy 目标卡片：${JSON.stringify(details)}`);
   }
   try {
     await api.clickCenter(selector);
@@ -3122,7 +3914,7 @@ async function downloadHighestPopularityCreative(
   if (await fileExists(filePath)) {
     const info = await stat(filePath);
     if (info.size > 1024) {
-      log(`复用已下载视频，跳过 BigSpy 搜索：${path.basename(filePath)}`);
+      debug(`复用已下载视频，跳过 BigSpy 搜索：${path.basename(filePath)}`);
       return {
         title: selection.title,
         popularity: 0,
@@ -3147,8 +3939,8 @@ async function downloadHighestPopularityCreative(
     throw new AppError("BIGSPY_VIDEO_NOT_FOUND", "BigSpy 素材详情中没有可下载的视频 URL");
   }
 
-  log(`下载视频到 videos/${path.basename(filePath)}`);
-  log(`视频 CDN：${new URL(videoUrl).hostname}`);
+  log(`下载视频：${path.basename(filePath)}`);
+  debug(`视频 CDN：${new URL(videoUrl).hostname}`);
   await api.download(videoUrl, filePath);
   const detailUrl = await api.url();
   await closeBigSpyCreativeByMask(api);
@@ -3192,7 +3984,7 @@ async function downloadPopularityCreatives(
     }
   }
   if (existing.length === videoCount) {
-    log(
+    debug(
       `复用 ${videoCount} 个已下载视频，跳过 BigSpy 搜索：${selection.title}`,
     );
     return existing;
@@ -3245,10 +4037,8 @@ async function downloadPopularityCreatives(
       );
     }
     const detailUrl = await api.url();
-    log(
-      `下载短剧《${selection.title}》视频 ${index + 1}/${videoCount}：${path.basename(filePath)}`,
-    );
     await api.download(videoUrl, filePath);
+    log(`视频 ${index + 1}/${videoCount} 下载完成`);
     await closeBigSpyCreativeByMask(api);
     result.push({
       title: selection.title,
@@ -3271,6 +4061,153 @@ function creativeFilePaths(title: string, videoCount: number): string[] {
         : `${safeFilename(title)} (${index + 1}).mp4`,
     ),
   );
+}
+
+async function loadSourceResourceCache(): Promise<SourceResourceCacheFile> {
+  if (!(await fileExists(SOURCE_RESOURCE_CACHE_PATH))) {
+    return {
+      version: 1,
+      updatedAt: "",
+      items: [],
+    };
+  }
+  try {
+    const raw = await readJson<Partial<SourceResourceCacheFile>>(SOURCE_RESOURCE_CACHE_PATH);
+    return {
+      version: 1,
+      updatedAt: cleanText(raw.updatedAt),
+      items: Array.isArray(raw.items) ? raw.items : [],
+    };
+  } catch (error) {
+    warn(`资源缓存无法读取，将重新建立：${(error as Error).message}`);
+    return {
+      version: 1,
+      updatedAt: "",
+      items: [],
+    };
+  }
+}
+
+async function existingCreativesForSelection(
+  selection: DramaSelection,
+  videoCount: number,
+  cachedCreatives: DownloadedCreative[] = [],
+): Promise<DownloadedCreative[]> {
+  const cachedByPath = new Map(
+    cachedCreatives
+      .filter((creative) => cleanText(creative.filePath))
+      .map((creative) => [path.resolve(creative.filePath).toLocaleLowerCase(), creative]),
+  );
+  const result: DownloadedCreative[] = [];
+  for (const filePath of creativeFilePaths(selection.title, videoCount)) {
+    if (!(await fileExists(filePath))) continue;
+    const info = await stat(filePath).catch(() => undefined);
+    if (!info || info.size <= 1024) continue;
+    const cached = cachedByPath.get(path.resolve(filePath).toLocaleLowerCase());
+    result.push({
+      title: selection.title,
+      popularity:
+        typeof cached?.popularity === "number" && Number.isFinite(cached.popularity)
+          ? cached.popularity
+          : 0,
+      videoUrl: cleanText(cached?.videoUrl),
+      filePath,
+      detailUrl: cleanText(cached?.detailUrl),
+    });
+  }
+  return result;
+}
+
+async function reusableSourceResources(
+  cache: SourceResourceCacheFile,
+  publishedTitles: string[],
+  count: number,
+  videoCount: number,
+): Promise<Array<{ selection: DramaSelection; creatives: DownloadedCreative[] }>> {
+  const publishedKeys = new Set(publishedTitles.map(normalizedTitle));
+  const candidates: Array<{
+    selection: DramaSelection;
+    creatives: DownloadedCreative[];
+    cachedAt: string;
+    completeness: number;
+  }> = [];
+  const seen = new Set<string>();
+  for (const item of cache.items) {
+    const title = cleanText(item.selection?.title);
+    const promotionText = cleanText(item.selection?.promotionText);
+    const titleKey = normalizedTitle(title);
+    if (
+      !title ||
+      !promotionText ||
+      !titleKey ||
+      publishedKeys.has(titleKey) ||
+      seen.has(titleKey)
+    ) {
+      continue;
+    }
+    seen.add(titleKey);
+    const selection: DramaSelection = {
+      title,
+      promotionText,
+      promotionLink: cleanText(item.selection?.promotionLink),
+      detailUrl: cleanText(item.selection?.detailUrl),
+    };
+    const creatives = await existingCreativesForSelection(
+      selection,
+      videoCount,
+      Array.isArray(item.creatives) ? item.creatives : [],
+    );
+    candidates.push({
+      selection,
+      creatives,
+      cachedAt: cleanText(item.cachedAt),
+      completeness: creatives.length / videoCount,
+    });
+  }
+  candidates.sort(
+    (left, right) =>
+      right.completeness - left.completeness ||
+      right.cachedAt.localeCompare(left.cachedAt),
+  );
+  return candidates.slice(0, count).map(({ selection, creatives }) => ({
+    selection,
+    creatives,
+  }));
+}
+
+async function saveSourceResourceCache(
+  cache: SourceResourceCacheFile,
+  resources: Array<{ selection: DramaSelection; creatives: DownloadedCreative[] }>,
+): Promise<void> {
+  const now = new Date().toISOString();
+  const merged = new Map<string, CachedSourceResource>();
+  for (const item of cache.items) {
+    const title = cleanText(item.selection?.title);
+    const key = normalizedTitle(title);
+    if (!key || !cleanText(item.selection?.promotionText)) continue;
+    merged.set(key, {
+      selection: item.selection,
+      creatives: Array.isArray(item.creatives) ? item.creatives : [],
+      cachedAt: cleanText(item.cachedAt) || now,
+    });
+  }
+  for (const resource of resources) {
+    const titleKey = normalizedTitle(resource.selection.title);
+    if (!titleKey || !cleanText(resource.selection.promotionText)) continue;
+    merged.set(titleKey, {
+      selection: resource.selection,
+      creatives: resource.creatives,
+      cachedAt: now,
+    });
+  }
+  const items = [...merged.values()]
+    .sort((left, right) => right.cachedAt.localeCompare(left.cachedAt))
+    .slice(0, 50);
+  await writeJsonAtomic(SOURCE_RESOURCE_CACHE_PATH, {
+    version: 1,
+    updatedAt: now,
+    items,
+  } satisfies SourceResourceCacheFile);
 }
 
 function shuffledHomepageDrafts(
@@ -3480,13 +4417,26 @@ async function waitForFacebookLoginCondition(
 ): Promise<void> {
   let deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (await waitForFacebookHumanVerification(api, label)) {
-      deadline = Date.now() + timeoutMs;
+    try {
+      if (await waitForFacebookHumanVerification(api, label)) {
+        deadline = Date.now() + timeoutMs;
+      }
+      const ready = await api.evaluate<boolean>(
+        `(() => { try { return !!(${expression}); } catch { return false; } })()`,
+      );
+      if (ready) return;
+    } catch (error) {
+      if (
+        error instanceof AppError &&
+        error.code === "FACEBOOK_HUMAN_VERIFICATION_TIMEOUT"
+      ) {
+        throw error;
+      }
+      if (!isTransientPageContextError(error)) throw error;
+      if (process.env.PINCHTAB_DEBUG === "1") {
+        warn(`${label}页面跳转中，继续等待登录结果：${(error as Error).message}`);
+      }
     }
-    const ready = await api.evaluate<boolean>(
-      `(() => { try { return !!(${expression}); } catch { return false; } })()`,
-    );
-    if (ready) return;
     if (Date.now() >= deadline) {
       throw new AppError("WAIT_TIMEOUT", `等待超时：${label}`, await api.url().catch(() => ""));
     }
@@ -3634,23 +4584,27 @@ async function ensureFacebookLogin(
   account: FacebookAccount,
   options: CliOptions,
 ): Promise<void> {
-  await api.navigate("https://www.facebook.com/login");
+  await api.navigate(FACEBOOK_HOME_URL);
   await waitForFacebookLoginCondition(
     api,
     `document.readyState === 'complete' && (
       !!document.querySelector('input[name="email"]') ||
-      (!location.pathname.includes('/login') && !!document.querySelector('[role="navigation"]'))
+      !!document.querySelector('[aria-label="Account, your profile"]')
     )`,
     60000,
-    "Facebook 登录页",
+    "Facebook 首页登录状态",
   );
 
   const loginState = await api.evaluate<{ needsLogin: boolean; signedIn: boolean }>(`(() => ({
-    needsLogin: !!document.querySelector('input[name="email"]'),
-    signedIn: !location.pathname.includes('/login') && !!document.querySelector('[role="navigation"]')
+    needsLogin: !!document.querySelector('input[name="email"]') &&
+      !document.querySelector('[aria-label="Account, your profile"]'),
+    signedIn: !location.pathname.includes('/login') &&
+      !location.pathname.includes('two_step_verification') &&
+      !location.pathname.includes('/checkpoint') &&
+      !!document.querySelector('[aria-label="Account, your profile"]')
   }))()`);
   if (loginState.signedIn && !loginState.needsLogin) {
-    log(`Facebook 已登录：${account.username}`);
+    log("账号登录成功");
     return;
   }
   if (!loginState.needsLogin) {
@@ -3660,25 +4614,56 @@ async function ensureFacebookLogin(
     );
   }
 
-  log(`Facebook 账号 ${account.username} 未登录`);
+  if (!(await api.url()).includes("/login")) {
+    await api.navigate("https://www.facebook.com/login");
+    await api.waitForExpression(
+      `document.readyState === 'complete' &&
+       !!document.querySelector('input[name="email"]') &&
+       !!document.querySelector('input[name="pass"]')`,
+      FACEBOOK_AUTH_TIMEOUT_MS,
+      "Facebook 标准登录表单",
+    );
+  }
+  log("账号未登录，开始登录");
   await api.fillVerified('input[name="email"]', account.username, "Facebook 邮箱");
   await jitter(options, 0.4);
   await api.fillVerified('input[name="pass"]', account.password, "Facebook 密码");
   await jitter(options, 0.5);
   await api.waitForExpression(
-    `[...document.querySelectorAll('button, [role="button"], input[type="submit"]')].some((el) => {
-      const text = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
-      return /^(登录|log ?in)$/i.test(text);
-    })`,
+    `!!document.querySelector('input[name="pass"]')`,
     FACEBOOK_AUTH_TIMEOUT_MS,
-    "Facebook 登录按钮",
+    "Facebook 登录表单",
   );
-  if (!(await api.clickInteractiveName(["Log in", "登录"], ["button"]))) {
-    const fallback = await findVisibleClickableByText(api, ["登录", "Log in"]);
-    if (!fallback) {
-      throw new AppError("FACEBOOK_LOGIN_BUTTON_NOT_FOUND", "Facebook 登录页找不到登录按钮");
-    }
-    await api.humanClick(fallback.selector);
+  const submitSelector = await api.evaluate<string | null>(`(() => {
+    ${cssPathFunction()}
+    const password = document.querySelector('input[name="pass"]');
+    const form = password?.closest('form');
+    const scope = form || document;
+    const candidates = [...scope.querySelectorAll(
+      'button, [role="button"], input[type="submit"]'
+    )].filter((el) => {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return rect.width > 2 && rect.height > 2 &&
+        style.display !== 'none' && style.visibility !== 'hidden' &&
+        !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+    });
+    const explicitSubmit = candidates.find((el) =>
+      el.matches('button[type="submit"], input[type="submit"], button[name="login"]'),
+    );
+    const namedLogin = candidates.find((el) =>
+      /^(登录|log ?in|se connecter|anmelden)$/i.test(
+        (el.innerText || el.value || el.getAttribute('aria-label') || '').trim(),
+      ),
+    );
+    const button = explicitSubmit || namedLogin;
+    return button ? cssPath(button) : null;
+  })()`);
+  if (submitSelector) {
+    await api.action({ kind: "click", selector: submitSelector, mode: "dom" });
+  } else {
+    await api.focusControl('input[name="pass"]');
+    await api.action({ kind: "press", key: "Enter" });
   }
   await sleep(1_000);
   await waitForFacebookHumanVerification(api, "Facebook 登录提交");
@@ -3838,7 +4823,7 @@ async function ensureFacebookLogin(
       FACEBOOK_AUTH_TIMEOUT_MS,
     "Facebook 登录完成",
   );
-  log(`Facebook 登录成功：${account.username}`);
+  log("账号登录成功");
 }
 
 async function handleFacebookPostLoginInterstitials(
@@ -4126,12 +5111,12 @@ async function openFacebookSeeAllProfiles(api: PinchTabApi): Promise<void> {
         12000,
         "Facebook See all profiles 二级菜单",
       );
-      log(`Facebook See all profiles 已打开（第 ${attempt} 次）`);
+      debug(`Facebook See all profiles 已打开（第 ${attempt} 次）`);
       return;
     } catch {
       // Retry with a freshly opened account menu.
     }
-    warn(`Facebook See all profiles 二级菜单未出现，重开菜单重试（${attempt}/3）`);
+    debug(`Facebook See all profiles 二级菜单未出现，重开菜单重试（${attempt}/3）`);
   }
   throw new AppError(
     "FACEBOOK_SEE_ALL_PROFILES_TIMEOUT",
@@ -4288,12 +5273,12 @@ async function openFacebookProfileMenu(
     for (let firstPoll = 0; firstPoll < 24; firstPoll++) {
       await sleep(250);
       if (await menuVisible()) {
-        log("头像菜单第一次点击后已正常展开");
+        debug("头像菜单第一次点击后已正常展开");
         return;
       }
     }
 
-    log("头像菜单第一次点击未展开，立即执行第二次点击");
+    debug("头像菜单第一次点击未展开，立即执行第二次点击");
     const secondClicked = await api.evaluate<boolean>(`(() => {
       const el = document.querySelector('[aria-label="Account, your profile"]');
       if (!el) return false;
@@ -4313,11 +5298,11 @@ async function openFacebookProfileMenu(
     for (let secondPoll = 0; secondPoll < 24; secondPoll++) {
       await sleep(500);
       if (await menuVisible()) {
-        log("头像菜单第二次点击已完成，读取最新身份列表");
+        debug("头像菜单第二次点击已完成，读取最新身份列表");
         return;
       }
     }
-    warn("头像菜单第二次点击后仍未展开，重试");
+    debug("头像菜单第二次点击后仍未展开，重试");
   }
   throw new AppError(
     "FACEBOOK_PROFILE_MENU_NOT_FOUND",
@@ -4349,7 +5334,7 @@ async function selectFacebookProfileInSwitcher(
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
   })()`);
   if (directSwitchPoint) {
-    log(`头像菜单直接切换到目标身份：${targetName}`);
+    debug(`头像菜单直接切换到目标身份：${targetName}`);
     for (const action of [
       { kind: "mouse-move", x: directSwitchPoint.x, y: directSwitchPoint.y },
       { kind: "mouse-down", button: "left" },
@@ -4438,7 +5423,7 @@ async function selectFacebookProfileInSwitcher(
   }
   if (target.currentlySelected) {
     await api.action({ kind: "press", key: "Escape" }).catch(() => undefined);
-    log(`当前已选择目标身份：${targetName}`);
+    debug(`当前已选择目标身份：${targetName}`);
     return;
   }
   for (const action of [
@@ -4478,7 +5463,7 @@ async function selectFacebookProfileInSwitcher(
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
   })()`);
   if (confirmPoint) {
-    log(`点击 Select profile 左下角 Switch 确认：${targetName}`);
+    debug(`点击 Select profile 左下角 Switch 确认：${targetName}`);
     for (const action of [
       { kind: "mouse-move", x: confirmPoint.x, y: confirmPoint.y },
       { kind: "mouse-down", button: "left" },
@@ -4526,11 +5511,11 @@ async function switchFacebookToPersonalProfile(
     }
 
     personalName = cleanText(personalSwitch.name).replace(/^Switch to\s+/i, "");
-    log(`切换到个人账号以创建 Page：${personalSwitch.name}（${attempt}/3）`);
+    debug(`切换到个人账号以创建 Page：${personalSwitch.name}（${attempt}/3）`);
     await selectFacebookProfileInSwitcher(api, personalName);
     await api.waitForNetworkIdle(20_000).catch(() => undefined);
     await verifyFacebookActiveProfile(api, personalName);
-    log(`已确认个人账号：${personalName}`);
+    debug(`已确认个人账号：${personalName}`);
     return;
   }
   throw new AppError(
@@ -4558,7 +5543,7 @@ async function verifyFacebookActiveProfile(
     );
     await api.action({ kind: "press", key: "Escape" }).catch(() => undefined);
     if (!targetStillOffered) {
-      log(`已确认当前 Facebook 身份：${targetName}`);
+      debug(`已确认当前 Facebook 身份：${targetName}`);
       return;
     }
     await sleep(500);
@@ -4619,7 +5604,7 @@ async function useFacebookPageIfPrompted(
       return button ? cssPath(button) : null;
     })()`);
     if (!switchPromptSelector) return false;
-    log(`检测到 Switch into ${expectedPageName || "Page"} 提示，点击左侧 Switch`);
+    debug(`检测到 Switch into ${expectedPageName || "Page"} 提示，点击左侧 Switch`);
     for (const mode of ["dom", "dispatch", undefined] as const) {
       await api.action({
         kind: "click",
@@ -4647,7 +5632,7 @@ async function useFacebookPageIfPrompted(
         })()`).catch(() => false);
         if (!promptStillVisible) {
           await api.waitForNetworkIdle(15_000).catch(() => undefined);
-          log(`已通过 Switch 进入主页：${expectedPageName || "Page"}`);
+          debug(`已通过 Switch 进入主页：${expectedPageName || "Page"}`);
           return true;
         }
       }
@@ -4657,7 +5642,7 @@ async function useFacebookPageIfPrompted(
       `Facebook 出现进入主页提示，但未能切换到 ${expectedPageName || "目标主页"}`,
     );
   }
-  log("检测到 Facebook Use Page 弹窗，切换为子主页身份");
+  debug("检测到 Facebook Use Page 弹窗，切换为子主页身份");
   for (const mode of ["dom", "dispatch", undefined] as const) {
     await api.action({
       kind: "click",
@@ -4677,7 +5662,7 @@ async function useFacebookPageIfPrompted(
       selector = await findUsePage().catch(() => null);
       if (!selector) {
         await api.waitForNetworkIdle(15_000).catch(() => undefined);
-        log("Facebook Use Page 已确认");
+        debug("Facebook Use Page 已确认");
         return true;
       }
     }
@@ -4720,7 +5705,7 @@ async function clickFacebookSwitchProfilesConfirmation(api: PinchTabApi): Promis
       "Facebook Switch profiles 弹窗找不到左下角 Switch 按钮",
     );
   }
-  log("点击 Switch profiles 弹窗左下角 Switch 确认");
+  debug("点击 Switch profiles 弹窗左下角 Switch 确认");
   for (const action of [
     { kind: "mouse-move", x: point.x, y: point.y },
     { kind: "mouse-down", button: "left" },
@@ -4807,7 +5792,7 @@ async function switchFacebookPageThroughCreatePost(
   page: FacebookPage,
   options: CliOptions,
 ): Promise<void> {
-  log(`通过身份切换面板切换到子主页：${page.name}`);
+  debug(`通过身份切换面板切换到子主页：${page.name}`);
   await openFacebookProfileMenu(api);
   await selectFacebookProfileInSwitcher(api, page.name);
   await api.waitForNetworkIdle(20_000).catch(() => undefined);
@@ -5045,14 +6030,14 @@ async function switchFacebookPageIdentity(
         normalizedTitle(pageName),
   );
   if (!switchNode) {
-    log(`当前可能已是目标主页，无需切换：${pageName}`);
+    debug(`当前可能已是目标主页，无需切换：${pageName}`);
     return;
   }
   await api.action({ kind: "click", ref: switchNode.ref, humanize: true }).catch((error) => {
     if (!(error instanceof PinchTabHttpError) || error.status !== 409) throw error;
   });
   await sleep(3500);
-  log(`已切换到主页身份：${pageName}`);
+  debug(`已切换到主页身份：${pageName}`);
 }
 
 async function ensureFacebookPageManageMode(
@@ -5062,7 +6047,7 @@ async function ensureFacebookPageManageMode(
   for (let attempt = 0; attempt < 3; attempt++) {
     const text = await api.bodyText();
     if (/Manage Page/i.test(text) && text.includes(pageName)) {
-      if (attempt > 0) log(`已进入主页管理身份：${pageName}`);
+      if (attempt > 0) debug(`已进入主页管理身份：${pageName}`);
       return;
     }
     const nodes = await api.interactiveNodes();
@@ -5082,7 +6067,7 @@ async function ensureFacebookPageManageMode(
         await sleep(1500);
         continue;
       }
-      if (attempt > 0) log(`已进入主页管理身份：${pageName}`);
+      if (attempt > 0) debug(`已进入主页管理身份：${pageName}`);
       return;
     }
     const switchButton = nodes.find(
@@ -6269,6 +7254,787 @@ async function openBulkUploadReelsComposer(api: PinchTabApi): Promise<void> {
   );
 }
 
+async function openCrossPageReelsComposer(
+  api: PinchTabApi,
+  businessUrl: string,
+): Promise<void> {
+  await api.navigate(businessUrl);
+  await api.waitForExpression(
+    `document.readyState === 'complete' && /Meta Business Suite/i.test(document.title) &&
+     [...document.querySelectorAll('button, [role="button"]')].some(
+       (el) => /^More$/i.test((el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim())
+     )`,
+    120_000,
+    "Meta Business Suite 跨主页入口",
+  );
+  const moreSelector = await api.evaluate<string | null>(`(() => {
+    ${cssPathFunction()}
+    const button = [...document.querySelectorAll('button, [role="button"]')].find(
+      (el) => /^More$/i.test((el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim()),
+    );
+    return button ? cssPath(button) : null;
+  })()`);
+  if (!moreSelector) {
+    throw new AppError("META_CROSSPAGE_MORE_NOT_FOUND", "找不到 Business Suite More");
+  }
+  await api.action({ kind: "click", selector: moreSelector, mode: "dom" });
+  await api.waitForExpression(
+    `[...document.querySelectorAll('[role="menuitem"], button, [role="button"]')].some(
+      (el) => /^Post reel across Pages$/i.test(
+        (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim()
+      )
+    )`,
+    30_000,
+    "Post reel across Pages 菜单",
+  );
+  const crossPageSelector = await api.evaluate<string | null>(`(() => {
+    ${cssPathFunction()}
+    const item = [...document.querySelectorAll('[role="menuitem"], button, [role="button"]')]
+      .find((el) => /^Post reel across Pages$/i.test(
+        (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim()
+      ));
+    return item ? cssPath(item) : null;
+  })()`);
+  if (!crossPageSelector) {
+    throw new AppError(
+      "META_CROSSPAGE_MENU_NOT_FOUND",
+      "找不到 Post reel across Pages",
+    );
+  }
+  await api.action({ kind: "click", selector: crossPageSelector, mode: "dom" }).catch((error) => {
+    const message = (error as Error).message || "";
+    if (
+      !/unexpected page navigation|navigation_changed/i.test(message) &&
+      (!(error instanceof PinchTabHttpError) || error.status !== 409)
+    ) {
+      throw error;
+    }
+  });
+  await api.waitForExpression(
+    `location.href.includes('reels_composer') &&
+     [...document.querySelectorAll('button, [role="button"]')].some(
+       (el) => /^Add Video$/i.test((el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim())
+     ) &&
+     [...document.querySelectorAll('[role="combobox"]')].some((el) =>
+       (() => {
+         let cursor = el;
+         for (let depth = 0; cursor && depth < 8; depth++, cursor = cursor.parentElement) {
+           const text = (cursor.innerText || '').replace(/\\s+/g, ' ').trim();
+           if (/^Post to\\b/i.test(text)) return true;
+         }
+         return false;
+       })()
+     )`,
+    120_000,
+    "Post reel across Pages 编辑器",
+  );
+}
+
+async function selectCrossPageTargets(
+  api: PinchTabApi,
+  pageNames: string[],
+): Promise<void> {
+  await api.waitForExpression(
+    `[...document.querySelectorAll('[role="combobox"]')].some((el) =>
+      (() => {
+        let cursor = el;
+        for (let depth = 0; cursor && depth < 8; depth++, cursor = cursor.parentElement) {
+          const text = (cursor.innerText || '').replace(/\\s+/g, ' ').trim();
+          if (/^Post to\\b/i.test(text)) return true;
+        }
+        return false;
+      })()
+    )`,
+    60_000,
+    "跨主页 Post to 选择器",
+  );
+  const comboSelector = await api.evaluate<string | null>(`(() => {
+    ${cssPathFunction()}
+    const combo = [...document.querySelectorAll('[role="combobox"]')].find(
+      (el) => {
+        let cursor = el;
+        for (let depth = 0; cursor && depth < 8; depth++, cursor = cursor.parentElement) {
+          const text = (cursor.innerText || '').replace(/\\s+/g, ' ').trim();
+          if (/^Post to\\b/i.test(text)) return true;
+        }
+        return false;
+      },
+    );
+    return combo ? cssPath(combo) : null;
+  })()`);
+  if (!comboSelector) {
+    throw new AppError("META_CROSSPAGE_TARGET_NOT_FOUND", "跨主页编辑器找不到 Post to");
+  }
+  await api.action({ kind: "click", selector: comboSelector, mode: "dom" });
+  await api.waitForExpression(
+    `!!document.querySelector('[role="listbox"]')`,
+    30_000,
+    "跨主页目标列表",
+  );
+
+  for (const pageName of pageNames) {
+    const selected = await api.evaluate<boolean>(`(() => {
+      const combo = document.querySelector(${JSON.stringify(comboSelector)});
+      return !!combo && (
+        (combo.innerText || '').includes(${JSON.stringify(pageName)}) ||
+        String(combo.getAttribute('aria-label') || '').includes(${JSON.stringify(pageName)})
+      );
+    })()`);
+    if (selected) continue;
+    const optionSelector = await api.evaluate<string | null>(`(() => {
+      ${cssPathFunction()}
+      const option = [...document.querySelectorAll('[role="option"]')].find(
+        (el) =>
+          (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim() ===
+            ${JSON.stringify(pageName)} &&
+          el.getAttribute('aria-disabled') !== 'true',
+      );
+      return option ? cssPath(option) : null;
+    })()`);
+    if (!optionSelector) {
+      throw new AppError(
+        "META_CROSSPAGE_TARGET_OPTION_NOT_FOUND",
+        `跨主页目标列表找不到或无法选择：${pageName}`,
+      );
+    }
+    await api.action({ kind: "click", selector: optionSelector, mode: "dom" });
+    await api.waitForExpression(
+      `(() => {
+        const combo = document.querySelector(${JSON.stringify(comboSelector)});
+        return !!combo && (combo.innerText || '').includes(${JSON.stringify(pageName)});
+      })()`,
+      15_000,
+      `选择跨主页目标：${pageName}`,
+    );
+  }
+  await api.action({ kind: "press", key: "Escape" }).catch(() => undefined);
+  debug(`跨主页目标已选择：${pageNames.join(" / ")}`);
+}
+
+async function dismissCrossPageOverlays(api: PinchTabApi): Promise<void> {
+  const closed = await api.evaluate<number>(`(() => {
+    const clean = (value) => (value || '')
+      .replace(/[\\u200b-\\u200d\\ufeff]/gi, '')
+      .replace(/\\s+/g, ' ')
+      .trim();
+    const buttons = [...document.querySelectorAll('button, [role="button"]')]
+      .filter((el) => /^(Close|关闭)$/i.test(clean(el.innerText || el.getAttribute('aria-label'))));
+    let count = 0;
+    for (const button of buttons) {
+      let text = '';
+      let cursor = button.parentElement;
+      for (let depth = 0; cursor && depth < 10; depth++, cursor = cursor.parentElement) {
+        text += ' ' + (cursor.innerText || '');
+      }
+      if (/All videos you post on Facebook are now reels|simplifying the way you create/i.test(text)) {
+        button.click();
+        count++;
+      }
+    }
+    const markers = [
+      /All videos you post on Facebook are now reels/i,
+      /We're simplifying the way you create/i,
+    ];
+    const overlays = [...document.querySelectorAll('div, section')].filter((el) => {
+      const text = clean(el.innerText);
+      if (!markers.some((marker) => marker.test(text))) return false;
+      if ([...el.children].some((child) => markers.some((marker) => marker.test(clean(child.innerText))))) {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 1 && rect.height > 1;
+    });
+    for (const overlay of overlays) {
+      overlay.style.display = 'none';
+      count++;
+    }
+    return count;
+  })()`).catch(() => 0);
+  if (closed > 0) {
+    log(`已关闭跨主页编辑器引导横幅：${closed} 个`);
+    await sleep(800);
+  }
+}
+
+async function waitForCrossPagePublishResult(
+  api: PinchTabApi,
+  page: FacebookPage,
+): Promise<"dialog" | "navigation"> {
+  const startedAt = Date.now();
+  const deadline = startedAt + 300_000;
+  let lastNoticeAt = startedAt;
+  let submissionActiveLogged = false;
+  while (Date.now() < deadline) {
+    const state = await api.evaluateViaCdp<{
+      dialog: boolean;
+      leftComposer: boolean;
+      publishing: boolean;
+    }>(`(() => {
+      const clean = (value) => String(value || '')
+        .replace(/[\\u200b-\\u200d\\ufeff]/g, '')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      const visible = (el) => {
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return rect.width > 1 && rect.height > 1 &&
+          style.display !== 'none' && style.visibility !== 'hidden';
+      };
+      const dialogs = [...document.querySelectorAll(
+        '[role="dialog"], [role="alertdialog"], [aria-modal="true"]'
+      )].filter(visible);
+      const dialog = dialogs.some((item) =>
+        [...item.querySelectorAll('button, [role="button"]')].some((button) =>
+          /^(done|terminé|terminer|完成|完成发布)$/i.test(
+            clean(button.innerText || button.getAttribute('aria-label')),
+          ),
+        ) ||
+        /Your reel across Pages is processing|Your reels were posted|Your reel was posted|Your reel is being shared|Posting your reel|Something went wrong|Couldn't share|Unable to share/i.test(
+          clean(item.innerText),
+        ),
+      );
+      const leftComposer =
+        !location.pathname.includes('reels_composer') &&
+        /^business\\.facebook\\.com$/i.test(location.hostname) &&
+        document.readyState === 'complete';
+      const publishing =
+        /Publishing your post|Posting your reel|Your reel is being shared|Your reel across Pages is processing/i.test(
+          clean(document.body?.innerText),
+        );
+      return { dialog, leftComposer, publishing };
+    })()`).catch(() => ({
+      dialog: false,
+      leftComposer: false,
+      publishing: false,
+    }));
+    if (state.dialog) return "dialog";
+    if (state.leftComposer) return "navigation";
+
+    const now = Date.now();
+    if (state.publishing) {
+      if (!submissionActiveLogged) {
+        log("已进入发布处理中，等待结果");
+        submissionActiveLogged = true;
+      }
+    }
+    if (now - lastNoticeAt >= 30_000) {
+      log(
+        `发布处理中，已等待 ${Math.floor((now - startedAt) / 1000)} 秒`,
+      );
+      lastNoticeAt = now;
+    }
+    await sleep(1_000);
+  }
+  throw new AppError(
+    "META_CROSSPAGE_PUBLISH_UNCERTAIN",
+    `跨主页 Reel 点击 Share 后 5 分钟仍未完成（${page.name}）`,
+    { page: page.name, url: await api.url().catch(() => "") },
+  );
+}
+
+async function submitCrossPageReel(
+  api: PinchTabApi,
+  page: FacebookPage,
+  onSubmitted?: () => Promise<void>,
+): Promise<void> {
+  let aiLabelHandled = false;
+  for (let step = 0; step < 4; step++) {
+    const shareLabels = [
+      "share",
+      "share now",
+      "share reel",
+      "post",
+      "publish",
+      "publier",
+      "partager",
+      "发布",
+      "分享",
+    ];
+    const nextLabels = ["next", "suivant", "下一步", "继续", "continue"];
+    await api.waitForExpression(
+      `(() => {
+        const shareLabels = ${JSON.stringify(shareLabels)};
+        const nextLabels = ${JSON.stringify(nextLabels)};
+        return [...document.querySelectorAll('button, [role="button"]')].some((el) => {
+          const text = (el.innerText || el.getAttribute('aria-label') || '')
+            .replace(/[\\u200b-\\u200d\\ufeff]/g, '')
+            .replace(/\\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+          const rect = el.getBoundingClientRect();
+          const isAction = nextLabels.includes(text) ||
+            (shareLabels.includes(text) && rect.top >= innerHeight * 0.25);
+          return isAction &&
+            rect.width > 2 && rect.height > 2 &&
+            !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+        });
+      })()`,
+      180_000,
+      `跨主页 Reel 下一步可点击（${page.name}）`,
+    );
+
+    if (!aiLabelHandled) {
+      const aiLabelSelector = await api.evaluate<string | null>(`(() => {
+        ${cssPathFunction()}
+        const control = [...document.querySelectorAll('[role="switch"], [role="checkbox"], button, [role="button"]')]
+          .find((el) =>
+            /Add AI label|Ajouter un label IA|添加 AI 标签/i.test(
+              el.innerText || el.getAttribute('aria-label') || '',
+            ),
+          );
+        if (!control) return null;
+        const checked = control.getAttribute('aria-checked') === 'true' ||
+          control.getAttribute('aria-pressed') === 'true' ||
+          !!control.querySelector('input:checked');
+        return checked ? 'CHECKED' : cssPath(control);
+      })()`);
+      if (aiLabelSelector && aiLabelSelector !== "CHECKED") {
+        await api.action({ kind: "click", selector: aiLabelSelector, mode: "dom" }).catch(() => undefined);
+        aiLabelHandled = true;
+      } else if (aiLabelSelector === "CHECKED") {
+        aiLabelHandled = true;
+      }
+    }
+
+    const actionSelector = await api.evaluate<{
+      selector: string;
+      text: string;
+      final: boolean;
+      x: number;
+      y: number;
+    } | null>(`(() => {
+      ${cssPathFunction()}
+      const shareLabels = ${JSON.stringify(shareLabels)};
+      const nextLabels = ${JSON.stringify(nextLabels)};
+      const clean = (value) => String(value || '')
+        .replace(/[\\u200b-\\u200d\\ufeff]/g, '')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      const visible = (el) => {
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return rect.width > 2 && rect.height > 2 &&
+          style.display !== 'none' && style.visibility !== 'hidden' &&
+          style.opacity !== '0';
+      };
+      const dialogs = [...document.querySelectorAll(
+        '[role="dialog"], [role="alertdialog"], [aria-modal="true"]'
+      )].filter(visible);
+      const activeDialog = dialogs[dialogs.length - 1];
+      const controls = [...document.querySelectorAll('button, [role="button"]')]
+        .filter((el) =>
+          visible(el) &&
+          !el.disabled &&
+          el.getAttribute('aria-disabled') !== 'true' &&
+          el.getAttribute('aria-current') !== 'step'
+        );
+      const allCandidates = controls.filter((el) => {
+        const text = clean(el.innerText || el.getAttribute('aria-label')).toLowerCase();
+        const rect = el.getBoundingClientRect();
+        return nextLabels.includes(text) ||
+          (shareLabels.includes(text) && rect.top >= innerHeight * 0.25);
+      });
+      const inDialog = activeDialog
+        ? allCandidates.filter((el) => activeDialog.contains(el))
+        : [];
+      const candidates = inDialog.length > 0 ? inDialog : allCandidates;
+      const backButtons = controls.filter(
+        (el) => clean(el.innerText || el.getAttribute('aria-label')).toLowerCase() === 'back',
+      );
+      const actionScore = (el) => {
+        const rect = el.getBoundingClientRect();
+        const sharesRowWithBack = backButtons.some((back) => {
+          const backRect = back.getBoundingClientRect();
+          return Math.abs(backRect.top - rect.top) <= 24 &&
+            backRect.right <= rect.left;
+        });
+        return (sharesRowWithBack ? 10000 : 0) +
+          (rect.top >= innerHeight * 0.45 ? 1000 : 0) +
+          rect.left +
+          rect.top / 10;
+      };
+      const shares = candidates
+        .filter((el) =>
+          shareLabels.includes(
+            clean(el.innerText || el.getAttribute('aria-label')).toLowerCase(),
+          ),
+        )
+        .sort((left, right) => actionScore(right) - actionScore(left));
+      const next = candidates
+        .filter((el) =>
+          nextLabels.includes(
+            clean(el.innerText || el.getAttribute('aria-label')).toLowerCase(),
+          ),
+        )
+        .sort((left, right) => actionScore(right) - actionScore(left));
+      const button = shares[0] || next[0];
+      return button
+        ? (() => {
+            const rect = button.getBoundingClientRect();
+            return {
+              selector: cssPath(button),
+              text: clean(button.innerText || button.getAttribute('aria-label')),
+              final: shares.length > 0,
+              x: Math.round(rect.left + rect.width / 2),
+              y: Math.round(rect.top + rect.height / 2),
+            };
+          })()
+        : null;
+    })()`);
+    if (!actionSelector) {
+      throw new AppError("META_CROSSPAGE_ACTION_NOT_FOUND", "跨主页 Reel 找不到下一步或发布按钮");
+    }
+    const actionLog = `跨主页 Reel 操作：${actionSelector.text} @ ${actionSelector.x},${actionSelector.y}（${page.name}）`;
+    if (actionSelector.final) log(actionLog);
+    else debug(actionLog);
+    let clickError: unknown;
+    try {
+      await api.humanClick(actionSelector.selector);
+    } catch (error) {
+      if (!actionSelector.final) throw error;
+      clickError = error;
+    }
+    if (actionSelector.final) {
+      if (clickError) {
+        throw new AppError(
+          "META_CROSSPAGE_SHARE_CLICK_FAILED",
+          `跨主页 Reel Share 点击后页面未进入发布状态（${page.name}）`,
+          { selector: actionSelector.selector, error: (clickError as Error).message },
+        );
+      }
+      log("已点击 Share（按钮已收到点击事件），等待发布结果");
+      let resultMode: "dialog" | "navigation";
+      try {
+        resultMode = await waitForCrossPagePublishResult(api, page);
+      } catch (error) {
+        if (
+          error instanceof AppError &&
+          error.code === "META_CROSSPAGE_PUBLISH_UNCERTAIN"
+        ) {
+          throw error;
+        }
+        throw new AppError(
+          "META_CROSSPAGE_PUBLISH_UNCERTAIN",
+          `跨主页 Reel 点击 Share 后未确认发布结果：${(error as Error).message}`,
+          {
+            page: page.name,
+            clickError:
+              clickError instanceof Error
+                ? clickError.message
+                : String(clickError || ""),
+          },
+        );
+      }
+      if (resultMode === "navigation") {
+        await onSubmitted?.();
+        log("发布完成，页面已返回 Business Suite");
+        await sleep(3_000);
+        debug(`跨主页 Reel 发布成功：${page.name}`);
+        return;
+      }
+
+      const resultState = await api.evaluate<string>(`(() => {
+        const clean = (value) => String(value || '')
+          .replace(/[\\u200b-\\u200d\\ufeff]/g, '')
+          .replace(/\\s+/g, ' ')
+          .trim();
+        const visible = (el) => {
+          const rect = el.getBoundingClientRect();
+          const style = getComputedStyle(el);
+          return rect.width > 1 && rect.height > 1 &&
+            style.display !== 'none' && style.visibility !== 'hidden';
+        };
+        const dialogs = [...document.querySelectorAll(
+          '[role="dialog"], [role="alertdialog"], [aria-modal="true"]'
+        )].filter(visible);
+        const text = dialogs.map((dialog) => clean(dialog.innerText)).join(' ');
+        return /Something went wrong|Couldn't share|Unable to share|failed/i.test(text)
+          ? 'error'
+          : 'success';
+      })()`);
+      if (resultState === "error") {
+        throw new AppError(
+          "META_CROSSPAGE_PUBLISH_FAILED",
+          `跨主页 Reel 发布失败，Facebook 返回错误弹窗（${page.name}）`,
+          { page: page.name },
+        );
+      }
+      log("发布确认弹窗已出现");
+      await onSubmitted?.();
+
+      // 结果弹窗中的 Done 是发布完成后的唯一退出动作。
+      await api.waitForExpression(
+        `(() => {
+          const clean = (value) => String(value || '')
+            .replace(/[\\u200b-\\u200d\\ufeff]/g, '')
+            .replace(/\\s+/g, ' ')
+            .trim();
+          const isDone = (el) => {
+            const rect = el.getBoundingClientRect();
+            const style = getComputedStyle(el);
+            return rect.width > 1 && rect.height > 1 &&
+              style.display !== 'none' && style.visibility !== 'hidden' &&
+              /^(done|terminé|terminer|完成|完成发布)$/i.test(clean(el.innerText || el.getAttribute('aria-label'))) &&
+              !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+          };
+          const dialogs = [...document.querySelectorAll(
+            '[role="dialog"], [role="alertdialog"], [aria-modal="true"]'
+          ]).filter((dialog) => {
+            const rect = dialog.getBoundingClientRect();
+            return rect.width > 1 && rect.height > 1;
+          });
+          const doneVisible = [...document.querySelectorAll(
+            'button, [role="button"]'
+          )].some(isDone);
+          const text = clean(document.body?.innerText);
+          const processing = dialogs.some((dialog) =>
+            /Your reel across Pages is processing|Posting your reel|Your reel is being shared/i.test(
+              clean(dialog.innerText),
+            ),
+          );
+          const completed =
+            /Your reels were posted|Your reel was posted|Your post was published|Reel shared|successfully shared/i.test(text);
+          return doneVisible ||
+            !location.pathname.includes('reels_composer') ||
+            (completed && !processing);
+        })()`,
+        5_000,
+        `跨主页 Reel Done 按钮出现（${page.name}）`,
+      ).catch(() => undefined);
+      const doneAction = await api.evaluate<{
+        doneSelector: string;
+        dialogSelector: string;
+      } | null>(`(() => {
+        ${cssPathFunction()}
+        const clean = (value) => String(value || '')
+          .replace(/[\\u200b-\\u200d\\ufeff]/g, '')
+          .replace(/\\s+/g, ' ')
+          .trim();
+        const visible = (el) => {
+          const rect = el.getBoundingClientRect();
+          const style = getComputedStyle(el);
+          return rect.width > 1 && rect.height > 1 &&
+            style.display !== 'none' && style.visibility !== 'hidden';
+        };
+        const isDone = (el) => visible(el) &&
+          /^(done|terminé|terminer|完成|完成发布)$/i.test(clean(el.innerText || el.getAttribute('aria-label'))) &&
+          !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+        const dialogs = [...document.querySelectorAll(
+          '[role="dialog"], [role="alertdialog"], [aria-modal="true"]'
+        )].filter(visible);
+        const inDialog = dialogs
+          .flatMap((dialog) => [...dialog.querySelectorAll('button, [role="button"]')])
+          .find(isDone);
+        const anywhere = [...document.querySelectorAll('button, [role="button"]')]
+          .find(isDone);
+        const button = inDialog || anywhere;
+        const dialog = button?.closest(
+          '[role="dialog"], [role="alertdialog"], [aria-modal="true"]'
+        ) || dialogs[0];
+        return button && dialog
+          ? {
+              doneSelector: cssPath(button),
+              dialogSelector: cssPath(dialog),
+            }
+          : null;
+      })()`);
+      if (!doneAction?.doneSelector || !doneAction.dialogSelector) {
+        const completion = await api.evaluate<{
+          leftComposer: boolean;
+          completed: boolean;
+          processing: boolean;
+        }>(`(() => {
+          const clean = (value) => String(value || '')
+            .replace(/[\\u200b-\\u200d\\ufeff]/g, '')
+            .replace(/\\s+/g, ' ')
+            .trim();
+          const visible = (el) => {
+            const rect = el.getBoundingClientRect();
+            const style = getComputedStyle(el);
+            return rect.width > 1 && rect.height > 1 &&
+              style.display !== 'none' && style.visibility !== 'hidden';
+          };
+          const dialogs = [...document.querySelectorAll(
+            '[role="dialog"], [role="alertdialog"], [aria-modal="true"]'
+          )].filter(visible);
+          const text = clean(document.body?.innerText);
+          return {
+            leftComposer: !location.pathname.includes('reels_composer'),
+            completed: /Your reels were posted|Your reel was posted|Your post was published|Reel shared|successfully shared/i.test(text),
+            processing: dialogs.some((dialog) =>
+              /Your reel across Pages is processing|Posting your reel|Your reel is being shared/i.test(
+                clean(dialog.innerText),
+              ),
+            ),
+          };
+        })()`);
+        if (completion.leftComposer || (completion.completed && !completion.processing)) {
+          log("发布完成（结果弹窗自动关闭，无需点击 Done）");
+          await sleep(3_000);
+          debug(`跨主页 Reel 发布成功：${page.name}`);
+          return;
+        }
+        warn(
+          `发布已提交，但没有找到可点击的 Done，直接关闭发布标签页（${page.name}）`,
+        );
+        await sleep(3_000);
+        return;
+      }
+      const { doneSelector, dialogSelector } = doneAction;
+      debug(`点击跨主页 Reel 结果弹窗 Done（${page.name}）`);
+      let doneError: unknown;
+      try {
+        await api.humanClick(doneSelector);
+      } catch (error) {
+        doneError = error;
+        await api.dispatchPointerClick(doneSelector).catch(() => undefined);
+      }
+      const doneGone = await api.waitForExpression(
+        `!(() => {
+          const dialog = document.querySelector(${JSON.stringify(dialogSelector)});
+          if (!dialog) return false;
+          const rect = dialog.getBoundingClientRect();
+          const style = getComputedStyle(dialog);
+          return rect.width > 1 && rect.height > 1 &&
+            style.display !== 'none' && style.visibility !== 'hidden';
+        })()`,
+        15_000,
+        `跨主页 Reel Done 弹窗关闭（${page.name}）`,
+      ).then(() => true).catch(() => false);
+      if (!doneGone) {
+        // 个别版本的 Done 只接受 DOM click。
+        try {
+          await api.action({ kind: "click", selector: doneSelector, mode: "dom" });
+        } catch (error) {
+          const message = (error as Error).message || "";
+          if (
+            !/unexpected page navigation|navigation_changed/i.test(message) &&
+            (!(error instanceof PinchTabHttpError) || error.status !== 409)
+          ) {
+            throw error;
+          }
+        }
+        await api.waitForExpression(
+          `!(() => {
+            const dialog = document.querySelector(${JSON.stringify(dialogSelector)});
+            if (!dialog) return false;
+            const rect = dialog.getBoundingClientRect();
+            const style = getComputedStyle(dialog);
+            return rect.width > 1 && rect.height > 1 &&
+              style.display !== 'none' && style.visibility !== 'hidden';
+          })()`,
+          15_000,
+          `跨主页 Reel Done 弹窗关闭（${page.name}）`,
+        ).catch(() => {
+          warn(
+            `发布已提交，Done 弹窗未关闭，继续关闭发布标签页（${page.name}）：${
+              doneError instanceof Error ? doneError.message : String(doneError || "")
+            }`,
+          );
+        });
+      }
+      // Facebook 需要短暂时间完成弹窗退出和发布状态同步，之后再关闭标签页。
+      await sleep(3_000);
+      debug(`跨主页 Reel 发布成功：${page.name}`);
+      return;
+    }
+    await sleep(1_000);
+  }
+  throw new AppError("META_CROSSPAGE_WIZARD_INCOMPLETE", "跨主页 Reel 向导超过四步仍未发布");
+}
+
+async function publishCrossPageItem(
+  pageApi: PinchTabApi,
+  targetPages: FacebookPage[],
+  item: FacebookPublishingBatchItem,
+  options: CliOptions,
+  onSubmitted?: () => Promise<void>,
+): Promise<void> {
+  const primaryPage = targetPages[0];
+  const { suiteApi, businessUrl } = await openBusinessSuiteHomeForPage(
+    pageApi,
+    primaryPage,
+  );
+  try {
+    await openCrossPageReelsComposer(suiteApi, businessUrl);
+    await selectCrossPageTargets(suiteApi, targetPages.map((page) => page.name));
+    await dismissCrossPageOverlays(suiteApi);
+    const addVideoSelector = await suiteApi.evaluate<string | null>(`(() => {
+      ${cssPathFunction()}
+      const button = [...document.querySelectorAll('button, [role="button"]')].find(
+        (el) => /^Add Video$/i.test(
+          (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim(),
+        ),
+      );
+      return button ? cssPath(button) : null;
+    })()`);
+    if (!addVideoSelector) {
+      throw new AppError("META_CROSSPAGE_ADD_VIDEO_NOT_FOUND", "找不到 Add Video");
+    }
+    await dismissCrossPageOverlays(suiteApi);
+    // PinchTab /upload 对单个文件有 5MB 上限，视频改用 CDP 直接写入文件输入框，
+    // 与旧版 Bulk upload reels 的做法保持一致。
+    const videoInputSelector = await suiteApi.evaluate<string | null>(`(() => {
+      ${cssPathFunction()}
+      const inputs = [...document.querySelectorAll('input[type="file"]')]
+        .filter((el) => /video/i.test(el.getAttribute('accept') || ''));
+      const input = inputs[inputs.length - 1];
+      if (!input) return null;
+      input.setAttribute('data-facebook-upload-target', 'crosspage-video');
+      return '[data-facebook-upload-target="crosspage-video"]';
+    })()`);
+    log(`上传视频：${path.basename(item.creative.filePath)}`);
+    if (videoInputSelector) {
+      await suiteApi.setFileInputFilesViaCdp(videoInputSelector, item.creative.filePath);
+    } else {
+      const uploaded = await suiteApi.setFileInputFilesViaCdpDom(item.creative.filePath);
+      if (!uploaded) {
+        await suiteApi.setFileInputFilesViaNativeChooser(
+          addVideoSelector,
+          item.creative.filePath,
+        );
+      }
+    }
+    await suiteApi.waitForExpression(
+      `(() => {
+        const nextReady = [...document.querySelectorAll('button, [role="button"]')].some(
+          (el) => /^Next$/i.test((el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim()) &&
+            !el.disabled && el.getAttribute('aria-disabled') !== 'true'
+        );
+        return nextReady;
+      })()`,
+      900_000,
+      "跨主页 Reel 视频上传完成",
+    );
+    log("视频上传完成，填写描述");
+    await sleep(1_000);
+    await fillBulkUploadDescription(
+      suiteApi,
+      0,
+      facebookReelDescription(item.selection),
+    );
+    log("视频描述已填写");
+    await suiteApi.waitForExpression(
+      `(() => {
+        const text = (document.body?.innerText || '')
+          .replace(/\\s+/g, ' ')
+          .trim();
+        const checking =
+          /Checking for copyrighted content|Checking copyright|Vérification des droits d'auteur|版权检查中|正在检查版权/i.test(text);
+        const passed =
+          /Your video is safe to publish|No copyright issues were found|Aucun problème de droits d'auteur|视频可安全发布|未发现版权问题|版权检查通过/i.test(text);
+        return passed && !checking;
+      })()`,
+      600_000,
+      `跨主页 Reel 版权检测通过（${primaryPage.name}）`,
+    );
+    log("版权检测已通过");
+    await submitCrossPageReel(suiteApi, primaryPage, onSubmitted);
+  } finally {
+    await suiteApi.close().catch(() => undefined);
+  }
+}
+
 async function completeBulkUploadPublication(
   api: PinchTabApi,
   page: FacebookPage,
@@ -6345,54 +8111,10 @@ async function fillBulkUploadDescription(
     if (normalizedTitle(state.text).includes(normalizedTitle(description))) {
       return;
     }
-    const inserted = await api.evaluate<boolean>(`(() => {
-      const visible = (el) => {
-        const rect = el.getBoundingClientRect();
-        const style = getComputedStyle(el);
-        return rect.width > 1 && rect.height > 1 &&
-          style.display !== 'none' && style.visibility !== 'hidden';
-      };
-      const editors = [...document.querySelectorAll(
-        '[contenteditable="true"][role="textbox"], textarea[aria-label*="Write into the dialogue box"]'
-      )].filter(visible);
-      const editor = editors[${index}];
-      if (!editor) return false;
-      editor.focus();
-      if (editor instanceof HTMLTextAreaElement) {
-        const setter = Object.getOwnPropertyDescriptor(
-          HTMLTextAreaElement.prototype,
-          'value',
-        )?.set;
-        if (!setter) return false;
-        setter.call(editor, ${JSON.stringify(description)});
-        editor.dispatchEvent(new InputEvent('input', {
-          bubbles: true,
-          inputType: 'insertText',
-          data: ${JSON.stringify(description)},
-        }));
-        editor.dispatchEvent(new Event('change', { bubbles: true }));
-        return true;
-      }
-      const selection = getSelection();
-      if (!selection) return false;
-      const range = document.createRange();
-      range.selectNodeContents(editor);
-      selection.removeAllRanges();
-      selection.addRange(range);
-      try {
-        return document.execCommand('insertText', false, ${JSON.stringify(description)});
-      } catch {
-        return false;
-      }
-    })()`).catch(() => false);
-    if (!inserted) {
-      await api.action({ kind: "focus", selector: state.selector });
-      await api.action({ kind: "press", key: "ctrl+a" }).catch(() => undefined);
-      await api.action({
-        kind: "keyboard-type",
-        text: description,
-      });
-    }
+    await api.clickCenter(state.selector);
+    await api.focusControl(state.selector);
+    await api.action({ kind: "press", key: "ctrl+a" }).catch(() => undefined);
+    await api.insertTextViaCdp(description);
     for (let poll = 0; poll < 20; poll++) {
       await sleep(200);
       const actual = await api.evaluate<string | null>(`(() => {
@@ -6412,7 +8134,21 @@ async function fillBulkUploadDescription(
         return;
       }
     }
-    warn(`Bulk upload 第 ${index + 1} 条描述写入后丢失，重新填写（${attempt}/4）`);
+    const actualText = await api.evaluate<string | null>(`(() => {
+      const visible = (el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 1 && rect.height > 1;
+      };
+      const editor = [...document.querySelectorAll(
+        '[contenteditable="true"][role="textbox"], textarea[aria-label*="Write into the dialogue box"]'
+      )].filter(visible)[${index}];
+      return editor ? String(editor.innerText || editor.value || '') : null;
+    })()`).catch(() => null);
+    warn(
+      `Bulk upload 第 ${index + 1} 条描述写入后丢失，重新填写（${attempt}/4），实际内容：${JSON.stringify(
+        actualText?.slice(0, 160),
+      )}`,
+    );
     await sleep(1_000);
   }
   throw new AppError(
@@ -6421,24 +8157,70 @@ async function fillBulkUploadDescription(
   );
 }
 
-async function openBusinessSuiteBulkTabForPage(
+async function openBusinessSuiteHomeForPage(
   pageApi: PinchTabApi,
   page: FacebookPage,
-): Promise<PinchTabApi> {
-  log(`切换子主页并打开 Business Suite tab：${page.name}`);
-  await openFacebookProfileMenu(pageApi);
-  await selectFacebookProfileInSwitcher(pageApi, page.name);
-  await pageApi.waitForNetworkIdle(20_000).catch(() => undefined);
-  await verifyFacebookActiveProfile(pageApi, page.name);
+): Promise<{ suiteApi: PinchTabApi; businessUrl: string }> {
+  log(`打开发布页（${page.name}）`);
   await pageApi.navigate(page.url);
   await pageApi.waitForExpression(
     `document.readyState === 'complete' && !!document.querySelector('[role="main"]')`,
     FACEBOOK_AUTH_TIMEOUT_MS,
     `Facebook 子主页 ${page.name}`,
   );
-  await useFacebookPageIfPrompted(pageApi, page.name);
+  await ensureFacebookPageManageMode(pageApi, page.name).catch((error) => {
+    debug(`页面内切换主页身份未完成 ${page.name}：${(error as Error).message}`);
+  });
+  let pageText = await pageApi.bodyText();
+  let active = pageText.includes(page.name) &&
+    /Manage Page|Business Dashboard/i.test(pageText) &&
+    !new RegExp(
+      `Switch into ${page.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'?s? Page`,
+      "i",
+    ).test(pageText);
+  if (!active) {
+    await openFacebookProfileMenu(pageApi);
+    await selectFacebookProfileInSwitcher(pageApi, page.name);
+    await pageApi.waitForNetworkIdle(20_000).catch(() => undefined);
+    await verifyFacebookActiveProfile(pageApi, page.name);
+    await pageApi.navigate(page.url);
+    await pageApi.waitForExpression(
+      `document.readyState === 'complete' && !!document.querySelector('[role="main"]')`,
+      FACEBOOK_AUTH_TIMEOUT_MS,
+      `Facebook 子主页 ${page.name}`,
+    );
+    await useFacebookPageIfPrompted(pageApi, page.name);
+    pageText = await pageApi.bodyText();
+    active =
+      pageText.includes(page.name) &&
+      !new RegExp(
+        `Switch into ${page.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'?s? Page`,
+        "i",
+      ).test(pageText);
+    if (!active) {
+      throw new AppError(
+        "FACEBOOK_PAGE_MANAGE_MODE_NOT_ACTIVE",
+        `未能进入子主页 ${page.name} 的管理身份`,
+      );
+    }
+  } else {
+    debug(`当前已是目标主页管理身份，跳过身份切换：${page.name}`);
+  }
   const businessUrl = await getMetaBusinessSuiteUrlForPage(pageApi, page);
   const suiteApi = await pageApi.openTab(businessUrl);
+  await suiteApi.waitForExpression(
+    `document.readyState === 'complete' && /Meta Business Suite/i.test(document.title)`,
+    120_000,
+    `Meta Business Suite 首页（${page.name}）`,
+  );
+  return { suiteApi, businessUrl };
+}
+
+async function openBusinessSuiteBulkTabForPage(
+  pageApi: PinchTabApi,
+  page: FacebookPage,
+): Promise<PinchTabApi> {
+  const { suiteApi } = await openBusinessSuiteHomeForPage(pageApi, page);
   try {
     await openBulkUploadReelsComposer(suiteApi);
     return suiteApi;
@@ -6686,8 +8468,9 @@ async function prepareFacebookPagesForPublishing(
     }
     const api = await profileManager.startProfile(profile);
     await ensureFacebookLogin(api, account, options);
+    profileManager.markFacebookAuthenticated(profile.id);
     await saveFacebookProfileId(ACCOUNTS_PATH, account.username, profile.id);
-    log(`Facebook 账号 ${account.username} 已绑定 profile ${profile.id}`);
+    debug(`Facebook 账号 ${account.username} 已绑定 profile ${profile.id}`);
 
     const configured =
       account.homepages
@@ -6771,9 +8554,11 @@ async function prepareFacebookPagesForPublishing(
       const rightOrder = homepageOrder.get(normalizedTitle(right.name)) ?? Number.MAX_SAFE_INTEGER;
       return leftOrder - rightOrder || left.name.localeCompare(right.name);
     });
-    log("已有主页不做资料批量修复；Bio/Location 仅在新主页创建完成后设置");
-    log(`账号 ${account.username} 的 ${pages.length} 个子主页已准备完成，可以开始发布`);
-    for (const page of pages) log(`预检主页：${page.name} | ${page.url}`);
+    log(
+      `主页准备完成（${pages.length}）：${orderedPages
+        .map((page) => page.name)
+        .join(" / ")}`,
+    );
     prepared.set(account.username, orderedPages);
   }
   return prepared;
@@ -6833,12 +8618,17 @@ async function runFacebookPublishing(
           (item) => item.username === account.username,
         )?.profileId;
       }
-      log(`Facebook profile：${profile.id}（${account.username}）`);
+      debug(`Facebook profile：${profile.id}（${account.username}）`);
 
       api = await profileManager.startProfile(profile);
-      await ensureFacebookLogin(api, account, options);
+      if (!profileManager.isFacebookAuthenticated(profile.id)) {
+        await ensureFacebookLogin(api, account, options);
+        profileManager.markFacebookAuthenticated(profile.id);
+      } else {
+        debug(`复用已验证的 Facebook 登录态：${account.username}`);
+      }
       await saveFacebookProfileId(ACCOUNTS_PATH, account.username, profile.id);
-      log(`Facebook 账号 ${account.username} 已绑定 profile ${profile.id}`);
+      debug(`Facebook 账号 ${account.username} 已绑定 profile ${profile.id}`);
 
       const pages = preparedPagesByAccount.get(account.username);
       if (!pages?.length) {
@@ -6848,7 +8638,6 @@ async function runFacebookPublishing(
         );
       }
 
-      log(`账号 ${account.username} 将发布到 ${pages.length} 个主页`);
       const currentTab = await api.request<{ tabId?: string }>("/url", {
         timeoutMs: 5000,
         retries: 0,
@@ -6867,119 +8656,72 @@ async function runFacebookPublishing(
         continue;
       }
 
-      const first = pendingPages[0];
-      log(`先发布第一个子主页：${first.page.name}`);
-      try {
-        await publishFacebookBatchToPage(
-          pageApi,
-          first.page,
-          first.pending,
-          options,
+      const pendingItems = batch.filter((item) =>
+        pendingPages.some((entry) => entry.pending.includes(item)),
+      );
+      for (const [itemIndex, item] of pendingItems.entries()) {
+        const targetPages = pendingPages
+          .filter((entry) => entry.pending.includes(item))
+          .map((entry) => entry.page);
+        if (targetPages.length === 0) continue;
+        section(
+          `视频 ${itemIndex + 1}/${pendingItems.length}：${item.selection.title}`,
         );
-        for (const item of first.pending) {
-          state.published[publishKey(item.selection.title, account.username, first.page.id)] = {
-            publishedAt: new Date().toISOString(),
-            title: item.selection.title,
+        log(
+          `目标主页：${targetPages
+            .map((page) => page.name)
+            .join(" / ")}`,
+        );
+        try {
+          let markedSubmitted = false;
+          const markSubmitted = async (): Promise<void> => {
+            if (markedSubmitted) return;
+            markedSubmitted = true;
+            for (const page of targetPages) {
+              state.published[
+                publishKey(item.selection.title, account.username, page.id)
+              ] = {
+                publishedAt: new Date().toISOString(),
+                title: item.selection.title,
+              };
+            }
+            await writeJsonAtomic(PUBLISH_STATE_PATH, state);
+            log(`视频已提交并写入发布状态：${item.selection.title}`);
           };
-        }
-        await writeJsonAtomic(PUBLISH_STATE_PATH, state);
-        log(`第一个子主页发布成功：${first.page.name}`);
-      } catch (error) {
-        completed = false;
-        if (isFacebookHumanVerificationTimeout(error)) {
-          await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
-            () => undefined,
+          await publishCrossPageItem(
+            pageApi,
+            targetPages,
+            item,
+            options,
+            markSubmitted,
           );
-        }
-        failures.push({
-          account: account.username,
-          page: first.page.name,
-          error: (error as Error).message,
-        });
-        warn(`第一个子主页发布失败 ${first.page.name}：${(error as Error).message}`);
-        throw error;
-      }
-
-      const remaining = pendingPages.slice(1);
-      if (remaining.length > 0) {
-        log(`预打开其余 ${remaining.length} 个子主页 Business Suite tab`);
-        const opened: Array<{
-          page: FacebookPage;
-          pending: FacebookPublishingBatchItem[];
-          suiteApi: PinchTabApi;
-        }> = [];
-        const parallelFailures: Array<Record<string, unknown>> = [];
-        for (const entry of remaining) {
-          try {
-            const suiteApi = await openBusinessSuiteBulkTabForPage(
-              pageApi,
-              entry.page,
-            );
-            opened.push({ ...entry, suiteApi });
-          } catch (error) {
-            if (isFacebookHumanVerificationTimeout(error)) {
-              await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
-                () => undefined,
-              );
-            }
-            parallelFailures.push({
-              account: account.username,
-              page: entry.page.name,
-              error: (error as Error).message,
-            });
-            warn(`预打开子主页失败 ${entry.page.name}：${(error as Error).message}`);
-          }
-        }
-
-        if (opened.length > 0) {
-          log(`其余 ${opened.length} 个子主页开始并行发布`);
-          const results = await Promise.allSettled(
-            opened.map((entry) =>
-              publishFacebookBatchToPage(
-                pageApi,
-                entry.page,
-                entry.pending,
-                options,
-                entry.suiteApi,
-              ),
-            ),
+          await markSubmitted();
+          log(
+            `视频完成 ${itemIndex + 1}/${pendingItems.length}：${item.selection.title}`,
           );
-          for (const [index, result] of results.entries()) {
-            const entry = opened[index];
-            if (result.status === "fulfilled") {
-              for (const item of entry.pending) {
-                state.published[publishKey(item.selection.title, account.username, entry.page.id)] = {
-                  publishedAt: new Date().toISOString(),
-                  title: item.selection.title,
-                };
-              }
-              log(`并行子主页发布成功：${entry.page.name}`);
-            } else {
-              if (isFacebookHumanVerificationTimeout(result.reason)) {
-                await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
-                  () => undefined,
-                );
-              }
-              parallelFailures.push({
-                account: account.username,
-                page: entry.page.name,
-                error: (result.reason as Error).message,
-              });
-              warn(`并行子主页发布失败 ${entry.page.name}：${(result.reason as Error).message}`);
-            }
-          }
-        }
-
-        await writeJsonAtomic(PUBLISH_STATE_PATH, state);
-        if (parallelFailures.length > 0) {
+        } catch (error) {
+          const crossPageUncertain =
+            error instanceof AppError &&
+            error.code === "META_CROSSPAGE_PUBLISH_UNCERTAIN";
           completed = false;
-          failures.push(...parallelFailures);
-          throw new AppError(
-            "FACEBOOK_PARALLEL_PAGES_INCOMPLETE",
-            `账号 ${account.username} 有 ${parallelFailures.length} 个子主页并行发布失败`,
-            parallelFailures,
+          if (isFacebookHumanVerificationTimeout(error)) {
+            await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
+              () => undefined,
+            );
+          }
+          failures.push({
+            account: account.username,
+            page: targetPages.map((page) => page.name),
+            error: (error as Error).message,
+            crossPageUncertain,
+          });
+          warn(
+            `素材发布失败 ${item.selection.title}：${targetPages
+              .map((page) => page.name)
+              .join(" / ")} ${(error as Error).message}`,
           );
         }
+        await jitter(options, 1.5);
       }
     } catch (error) {
       completed = false;
@@ -7027,188 +8769,319 @@ async function runFacebookPublishing(
   }
 }
 
-async function runFacebookAccountWorker(options: CliOptions): Promise<void> {
-  if (!options.workerAccount || !options.batchFile) {
-    throw new AppError(
-      "FACEBOOK_WORKER_ARGUMENT_MISSING",
-      "Facebook 账号子进程缺少 worker-account 或 batch-file",
+async function terminateStalePublishProcesses(): Promise<void> {
+  let processIds: number[] = [];
+  if (process.platform === "win32") {
+    const powershell = path.join(
+      process.env.SystemRoot || "C:\\Windows",
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe",
     );
-  }
-  const config = await validateConfig(true);
-  const account = config.accounts.facebook.find(
-    (item) => item.username === options.workerAccount,
-  );
-  if (!account) {
-    throw new AppError(
-      "FACEBOOK_WORKER_ACCOUNT_NOT_FOUND",
-      `accounts.json 中找不到 Facebook 账号 ${options.workerAccount}`,
-    );
-  }
-  if (account.needVerify) {
-    throw new AppError(
-      "FACEBOOK_ACCOUNT_NEEDS_VERIFICATION",
-      `账号 ${account.username} 已标记 needVerify=true，跳过发布`,
-    );
-  }
-  const batchFile = await readJson<FacebookPublishingBatchFile>(options.batchFile);
-  if (!Array.isArray(batchFile.items) || batchFile.items.length === 0) {
-    throw new AppError("FACEBOOK_WORKER_BATCH_EMPTY", "账号子进程收到空素材批次");
+    const output = execFileSync(
+      powershell,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-CimInstance Win32_Process -Filter \"Name = 'node.exe'\" | " +
+          "Where-Object { $_.CommandLine -match '(^|[\\\\/\\s\"''])index\\.ts([\"'']|\\s|$)' -and " +
+          "$_.CommandLine -match '--yes' } | " +
+          "Select-Object -ExpandProperty ProcessId | ConvertTo-Json -Compress",
+      ],
+      { encoding: "utf8", windowsHide: true, timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+    processIds = (output.match(/\d+/g) || []).map(Number);
+  } else {
+    const output = execFileSync("ps", ["-eo", "pid=,args="], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    processIds = output
+      .split(/\r?\n/)
+      .map((line) => line.trim().match(/^(\d+)\s+(.*)$/))
+      .filter(
+        (match): match is RegExpMatchArray =>
+          !!match && /\bindex\.ts\b/.test(match[2]) && match[2].includes("--yes"),
+      )
+      .map((match) => Number(match[1]));
   }
 
-  const runtime = new PinchTabRuntime(options);
-  let manager: PinchTabApi | undefined;
-  let profile: ProfileSummary | undefined;
-  let succeeded = false;
-  try {
-    manager = await runtime.start();
-    const profileManager = new ProfileManager(manager, runtime.token, options);
-    const profileName =
-      `facebook-${account.username}`.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60);
-    profile = await profileManager.ensureProfile(
-      profileName,
-      `Facebook automation for ${account.username}`,
-      account.profileId,
-    );
-    if (account.profileId !== profile.id) {
-      await saveFacebookProfileId(ACCOUNTS_PATH, account.username, profile.id);
-    }
-    const singleAccounts: AccountsFile = {
-      ...config.accounts,
-      facebook: [account],
-    };
-    const prepared = await prepareFacebookPagesForPublishing(
-      profileManager,
-      singleAccounts,
-      config.homepages,
-      config.automation.facebookPagesPerAccount,
-      options,
-    );
-    await runFacebookPublishing(
-      runtime,
-      manager,
-      profileManager,
-      singleAccounts,
-      config.homepages,
-      prepared,
-      batchFile.items,
-      options,
-      account.username,
-      false,
-    );
-    succeeded = true;
-    await new ProfileManager(manager, runtime.token, options).stopProfile(profile);
-    log(`全部子主页发布完成，已关闭 Facebook profile 和浏览器：${account.username}`);
-    profile = undefined;
-    log(`Facebook 账号子进程发布完成：${account.username}`);
-  } catch (error) {
-    if (isFacebookHumanVerificationTimeout(error)) {
-      await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
-        (updateError) => {
-          warn(
-            `标记账号需要人工校验失败 ${account.username}：${(updateError as Error).message}`,
-          );
-        },
-      );
-      warn(`账号 ${account.username} 已标记 needVerify=true，后续发布将跳过`);
-    }
-    throw error;
-  } finally {
-    if (profile && manager) {
+  const candidates = [...new Set(processIds)].filter(
+    (pid) => Number.isInteger(pid) && pid > 4 && pid !== process.pid,
+  );
+  if (candidates.length === 0) return;
+
+  warn(`发现旧发布进程，准备关闭：${candidates.join(" / ")}`);
+  if (process.platform === "win32") {
+    for (const pid of candidates) {
       try {
-        await new ProfileManager(manager, runtime.token, options).stopProfile(profile);
-        log(`已关闭 Facebook profile 和浏览器：${account.username}`);
-      } catch (error) {
-        warn(`关闭 Facebook profile 失败 ${account.username}：${(error as Error).message}`);
+        execFileSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+          timeout: 10_000,
+        });
+        log(`已关闭旧发布进程树：PID ${pid}`);
+      } catch {
+        // A parent tree may already have terminated one of its child processes.
       }
     }
-    await runtime.stop();
-    log(
-      `Facebook 账号子进程退出，释放并发槽位：${account.username}` +
-        (succeeded ? "" : "（未完成）"),
-    );
+    await sleep(1_000);
+    return;
+  }
+
+  for (const pid of candidates) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // Process exited before the signal was delivered.
+    }
+  }
+  await sleep(1_000);
+  for (const pid of candidates) {
+    try {
+      process.kill(pid, 0);
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already stopped.
+    }
   }
 }
 
-async function runAccountWorkers(
-  usernames: string[],
-  concurrency: number,
-  batchFile: string,
-  workerStateDir: string,
-  options: CliOptions,
-  onAccountSuccess?: (username: string) => Promise<void>,
-): Promise<Array<{ username: string; code: number | null; error?: string }>> {
-  const results: Array<{ username: string; code: number | null; error?: string }> = [];
-  let nextIndex = 0;
-  let accountWriteQueue = Promise.resolve();
-  const workers = Array.from(
-    { length: Math.min(concurrency, usernames.length) },
-    async () => {
-      while (true) {
-        const index = nextIndex++;
-        if (index >= usernames.length) return;
-        const username = usernames[index];
-        const workerStatePath = path.join(
-          workerStateDir,
-          `${safeFilename(username)}.json`,
-        );
-        await unlink(workerStatePath).catch(() => undefined);
-        const result = await new Promise<{
-          username: string;
-          code: number | null;
-          error?: string;
-        }>((resolve) => {
-          const args = [
-            "--experimental-strip-types",
-            path.join(SCRIPT_DIR, "index.ts"),
-            "--yes",
-            `--worker-account=${username}`,
-            `--batch-file=${batchFile}`,
-          ];
-          if (!options.headed) args.push("--headless");
-          const child = spawn(process.execPath, args, {
-            cwd: SCRIPT_DIR,
-            windowsHide: true,
-            stdio: "inherit",
-            env: {
-              ...process.env,
-              PINCHTAB_PUBLISH_STATE_PATH: workerStatePath,
-            },
-          });
-          child.once("error", (error) =>
-            resolve({ username, code: null, error: error.message }),
-          );
-          child.once("exit", (code) => resolve({ username, code }));
+async function forceCloseResidualProjectBrowsers(
+  basePort: number,
+  closeInstanceServices = true,
+): Promise<void> {
+  if (process.platform !== "win32") return;
+  const profileRoot = path.join(RUNTIME_DIR, "profiles");
+  const powershell = path.join(
+    process.env.SystemRoot || "C:\\Windows",
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+  const escapedRoot = profileRoot.replace(/'/g, "''");
+  const output = execFileSync(
+    powershell,
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "Get-CimInstance Win32_Process -Filter \"Name = 'chrome.exe'\" | " +
+        `Where-Object { $_.CommandLine -like '*${escapedRoot}*' -and ` +
+        "$_.CommandLine -notmatch '--type=' } | " +
+        "Select-Object -ExpandProperty ProcessId | ConvertTo-Json -Compress",
+    ],
+        { encoding: "utf8", windowsHide: true, timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] },
+  ).trim();
+  const processIds = [...new Set((output.match(/\d+/g) || []).map(Number))].filter(
+    (pid) => Number.isInteger(pid) && pid > 4 && pid !== process.pid,
+  );
+  if (processIds.length > 0) {
+    warn(`发现残留的项目 profile 浏览器，强制关闭：${processIds.join(" / ")}`);
+    for (const pid of processIds) {
+      try {
+        execFileSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+          timeout: 15_000,
         });
-        log(`Facebook 账号子进程已退出，调度下一账号：${username}`);
-        if (result.code === 0 && onAccountSuccess) {
-          const update = accountWriteQueue.then(() => onAccountSuccess(username));
-          accountWriteQueue = update.catch(() => undefined);
-          try {
-            await update;
-          } catch (error) {
-            result.code = null;
-            result.error = `发布成功但更新 accounts.json 日期失败：${(error as Error).message}`;
+        log(`已关闭残留 profile 浏览器进程树：PID ${pid}`);
+      } catch {
+        // A parent tree may already have terminated one of its children.
+      }
+    }
+  }
+
+  if (!closeInstanceServices) {
+    await sleep(500);
+    return;
+  }
+
+  const portEnd = basePort + 100;
+  const listenerOutput = execFileSync(
+    powershell,
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "Get-NetTCPConnection -State Listen | " +
+        `Where-Object { $_.LocalPort -ge ${basePort} -and $_.LocalPort -le ${portEnd} } | ` +
+        "Select-Object -ExpandProperty OwningProcess -Unique | ConvertTo-Json -Compress",
+    ],
+    { encoding: "utf8", windowsHide: true, timeout: 15_000 },
+  ).trim();
+  const listenerPids = [...new Set((listenerOutput.match(/\d+/g) || []).map(Number))];
+  for (const pid of listenerPids) {
+    try {
+      const processInfo = execFileSync(
+        powershell,
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `$p = Get-Process -Id ${pid} -ErrorAction Stop; $p.ProcessName`,
+        ],
+        { encoding: "utf8", windowsHide: true, timeout: 5_000 },
+      ).trim().toLocaleLowerCase();
+      if (!processInfo.startsWith("pinchtab")) continue;
+      execFileSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+        timeout: 15_000,
+      });
+      log(`已关闭残留 PinchTab 实例服务：PID ${pid}`);
+    } catch {
+      // Listener may have exited while being inspected.
+    }
+  }
+  await sleep(1_000);
+}
+
+async function closeRunningProjectProfiles(
+  profileManager: ProfileManager,
+  config: LoadedConfig,
+): Promise<void> {
+  const sourceBinding = (await fileExists(SOURCE_PROFILE_PATH))
+    ? await readJson<SourceProfileBinding>(SOURCE_PROFILE_PATH).catch(() => undefined)
+    : undefined;
+  const profileIds = new Set(
+    [
+      ...config.accounts.facebook.map((account) => cleanText(account.profileId)),
+      cleanText(sourceBinding?.profileId),
+    ].filter(Boolean),
+  );
+  const profileNames = new Set(
+    [
+      ...config.accounts.facebook.map((account) =>
+        `facebook-${account.username}`.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60),
+      ),
+      cleanText(sourceBinding?.profileName) || "short-drama-sources",
+    ].filter(Boolean),
+  );
+  const profiles = await profileManager.manager.request<ProfileSummary[]>("/profiles");
+  const targets = profiles.filter(
+    (profile) => profileIds.has(profile.id) || profileNames.has(profile.name || ""),
+  );
+  const instances = await profileManager.manager
+    .request<Array<Record<string, unknown>>>("/instances", {
+      timeoutMs: 10_000,
+      retries: 0,
+    })
+    .catch(() => []);
+  const activeTargets = targets.filter((profile) =>
+    instances.some(
+      (instance) =>
+        cleanText(instance.profileId) === profile.id ||
+        cleanText(instance.profileName) === profile.name,
+    ),
+  );
+  if (activeTargets.length === 0) return;
+
+  warn(
+    `关闭上次残留的浏览器：${activeTargets
+      .map((profile) => profile.name || profile.id)
+      .join(" / ")}`,
+  );
+  for (const profile of activeTargets) {
+    try {
+      await profileManager.stopProfile(profile);
+    } catch (error) {
+      warn(
+        `关闭旧 profile 失败 ${profile.name || profile.id}：${(error as Error).message}`,
+      );
+    }
+  }
+  debug("发布启动前的旧 profile 清理完成");
+}
+
+async function runFacebookAccountsSequentially(
+  config: LoadedConfig,
+  runtime: PinchTabRuntime,
+  manager: PinchTabApi,
+  profileManager: ProfileManager,
+  accounts: FacebookAccount[],
+  batch: FacebookPublishingBatchItem[],
+  options: CliOptions,
+): Promise<Array<{ username: string; success: boolean; error?: string }>> {
+  const results: Array<{ username: string; success: boolean; error?: string }> = [];
+  for (const [accountIndex, account] of accounts.entries()) {
+    setLogContext(account.username);
+    section(
+      `账号 ${accountIndex + 1}/${accounts.length} 开始`,
+    );
+    let profile: ProfileSummary | undefined;
+    try {
+      const profileName =
+        `facebook-${account.username}`.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60);
+      profile = await profileManager.ensureProfile(
+        profileName,
+        `Facebook automation for ${account.username}`,
+        account.profileId,
+      );
+      if (account.profileId !== profile.id) {
+        await saveFacebookProfileId(ACCOUNTS_PATH, account.username, profile.id);
+        account.profileId = profile.id;
+      }
+      const singleAccounts: AccountsFile = {
+        ...config.accounts,
+        facebook: [account],
+      };
+      const prepared = await prepareFacebookPagesForPublishing(
+        profileManager,
+        singleAccounts,
+        config.homepages,
+        config.automation.facebookPagesPerAccount,
+        options,
+      );
+      await runFacebookPublishing(
+        runtime,
+        manager,
+        profileManager,
+        singleAccounts,
+        config.homepages,
+        prepared,
+        batch,
+        options,
+        account.username,
+        false,
+      );
+      const date = currentShanghaiDate();
+      await saveFacebookPublishedDate(ACCOUNTS_PATH, account.username, date);
+      log(`账号发布成功（${date}）`);
+      results.push({ username: account.username, success: true });
+    } catch (error) {
+      if (isFacebookHumanVerificationTimeout(error)) {
+        await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
+          (updateError) => {
+            warn(
+              `标记账号需要人工校验失败 ${account.username}：${(updateError as Error).message}`,
+            );
+          },
+        );
+        warn(`账号 ${account.username} 已标记 needVerify=true，后续发布将跳过`);
+      }
+      const message = (error as Error).message;
+      warn(`Facebook 账号发布失败 ${account.username}：${message}`);
+      results.push({ username: account.username, success: false, error: message });
+    } finally {
+      if (profile) {
+        try {
+          await profileManager.stopProfile(profile);
+          debug(`账号 profile 和浏览器已关闭：${account.username}`);
+        } catch (error) {
+          const message = (error as Error).message;
+          if (!/no active instance|404/i.test(message)) {
+            warn(`关闭 Facebook profile 失败 ${account.username}：${message}`);
           }
         }
-        results.push(result);
       }
-    },
-  );
-  await Promise.all(workers);
-  return results;
-}
-
-async function mergeWorkerPublishStates(workerStateDir: string): Promise<void> {
-  const target = await loadPublishState();
-  if (!(await fileExists(workerStateDir))) return;
-  const files = await readdir(workerStateDir);
-  for (const file of files.filter((name) => name.endsWith(".json"))) {
-    const state = await readJson<PublishStateFile>(
-      path.join(workerStateDir, file),
-    ).catch(() => ({ published: {} }));
-    Object.assign(target.published, state.published);
+    }
+    await jitter(options, 3);
   }
-  await writeJsonAtomic(PUBLISH_STATE_PATH, target);
+  return results;
 }
 
 type LoadedConfig = Awaited<ReturnType<typeof validateConfig>>;
@@ -7353,6 +9226,7 @@ async function probeFacebookUploaderPages(
       `accounts.json 中找不到 Facebook 账号 ${options.facebookProbeAccount}`,
     );
   }
+  setLogContext(account.username);
   const profileName =
     `facebook-${account.username}`.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60);
   const profile = await profileManager.ensureProfile(
@@ -7408,6 +9282,7 @@ async function checkFacebookAccounts(
   }
 
   for (const account of accountsToCheck) {
+    setLogContext(account.username);
     const profileName =
       `facebook-${account.username}`.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60);
     const profile = await profileManager.ensureProfile(
@@ -7435,6 +9310,39 @@ async function checkFacebookAccounts(
   }
 }
 
+async function runStandalonePinchTab(options: CliOptions): Promise<void> {
+  section("启动 PinchTab");
+  const runtime = new PinchTabRuntime(options);
+  const manager = await runtime.start();
+  const health = await manager.health();
+  log(
+    `PinchTab 已就绪：http://127.0.0.1:${options.port}（${String(
+      health.status || "unknown",
+    )}）`,
+  );
+  log("保持此进程运行；发布时另开终端执行 npm run publish");
+
+  await new Promise<void>((resolve) => {
+    let finished = false;
+    const finish = (): void => {
+      if (finished) return;
+      finished = true;
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+      resolve();
+    };
+    const shutdown = (): void => {
+      void runtime.stop().finally(finish);
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+    runtime.process?.once("exit", () => {
+      warn("PinchTab 管理服务已退出");
+      finish();
+    });
+  });
+}
+
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
@@ -7449,7 +9357,7 @@ async function main(): Promise<void> {
     log(`可用主页配置：${config.homepages.length} 个`);
     log(`已发布短剧：${config.published.length} 条`);
     log(
-      `运行配置：短剧 ${config.automation.dramaSelectionCount} 部，每部视频 ${config.automation.videosPerDrama} 个，每账号主页 ${config.automation.facebookPagesPerAccount} 个，账号子进程并发 ${config.automation.maxFacebookAccountProcesses}`,
+      `运行配置：短剧 ${config.automation.dramaSelectionCount} 部，每部视频 ${config.automation.videosPerDrama} 个，每账号主页 ${config.automation.facebookPagesPerAccount} 个，账号严格串行处理`,
     );
     const binary = await resolvePinchTabBinary();
     const chrome = discoverChromeBinary();
@@ -7458,12 +9366,32 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (options.workerAccount) {
-    await runFacebookAccountWorker(options);
+  if (options.startPinchTab) {
+    await runStandalonePinchTab(options);
     return;
   }
 
-  log("启动独立 PinchTab 运行时");
+  if (options.confirmPublish) {
+    try {
+      await terminateStalePublishProcesses();
+    } catch (error) {
+      warn(
+        `旧发布进程扫描失败，跳过该步骤并继续启动：${(error as Error).message}`,
+      );
+    }
+    try {
+      await forceCloseResidualProjectBrowsers(
+        options.port,
+        !options.externalPinchTab,
+      );
+    } catch (error) {
+      warn(
+        `残留浏览器扫描失败，继续交给 PinchTab cleanup 处理：${(error as Error).message}`,
+      );
+    }
+  }
+
+  section("准备发布环境");
   const runtime = new PinchTabRuntime(options);
   let manager: PinchTabApi | undefined;
   let profileManager: ProfileManager | undefined;
@@ -7475,12 +9403,15 @@ async function main(): Promise<void> {
     sourceProfileStopped = true;
     await profileManager.stopProfile(sourceProfile);
     serviceApi = undefined;
-    log(`王牌智媒 / BigSpy profile 已停止：${sourceProfile.name || sourceProfile.id}`);
+    debug(`王牌智媒 / BigSpy profile 已停止：${sourceProfile.name || sourceProfile.id}`);
   };
 
   try {
     manager = await runtime.start();
     profileManager = new ProfileManager(manager, runtime.token, options);
+    if (options.confirmPublish) {
+      await closeRunningProjectProfiles(profileManager, config);
+    }
     if (options.facebookProbeAccount) {
       await probeFacebookUploaderPages(profileManager, config, options);
       return;
@@ -7489,75 +9420,134 @@ async function main(): Promise<void> {
       await checkFacebookAccounts(profileManager, config, options);
       return;
     }
-    const storedSourceProfile = (await fileExists(SOURCE_PROFILE_PATH))
-      ? await readJson<SourceProfileBinding>(SOURCE_PROFILE_PATH)
-      : undefined;
-    const serviceProfileName = cleanText(storedSourceProfile?.profileName) || "short-drama-sources";
-    const serviceProfile = await profileManager.ensureProfile(
-      serviceProfileName,
-      "Shared profile for 王牌智媒 and BigSpy",
-      cleanText(storedSourceProfile?.profileId) || undefined,
-    );
-    sourceProfile = serviceProfile;
-    await writeJsonAtomic(SOURCE_PROFILE_PATH, {
-      profileId: serviceProfile.id,
-      profileName: serviceProfile.name || serviceProfileName,
-      updatedAt: new Date().toISOString(),
-    } satisfies SourceProfileBinding);
-    log(`王牌智媒 / BigSpy 共用 PinchTab profile：${serviceProfile.id}`);
-    serviceApi = await profileManager.startProfile(serviceProfile);
-
     const testTitle = cleanText(process.env.PINCHTAB_TEST_BIGSPY_TITLE || "");
     const testTitles = cleanText(process.env.PINCHTAB_TEST_BIGSPY_TITLES || "")
       .split("|")
       .map(cleanText)
       .filter(Boolean);
-    let selections: DramaSelection[];
+    const sourceCache = await loadSourceResourceCache();
+    const cachedResources = testTitle || testTitles.length
+      ? []
+      : await reusableSourceResources(
+          sourceCache,
+          config.published,
+          config.automation.dramaSelectionCount,
+          config.automation.videosPerDrama,
+        );
+    let selections = cachedResources.map((resource) => resource.selection);
+    const creativeByTitle = new Map<string, DownloadedCreative[]>();
+    for (const resource of cachedResources) {
+      creativeByTitle.set(normalizedTitle(resource.selection.title), resource.creatives);
+      debug(
+        `复用资源缓存：${resource.selection.title}（已下载 ${resource.creatives.length}/${config.automation.videosPerDrama} 个视频）`,
+      );
+    }
+    if (cachedResources.length > 0) {
+      log(`资源缓存：复用 ${cachedResources.length} 部短剧`);
+    }
+
+    let needsSourceBrowser =
+      selections.length < config.automation.dramaSelectionCount;
+    if (!needsSourceBrowser) {
+      needsSourceBrowser = selections.some(
+        (selection) =>
+          (creativeByTitle.get(normalizedTitle(selection.title))?.length || 0) <
+          config.automation.videosPerDrama,
+      );
+    }
+    if (testTitle || testTitles.length) needsSourceBrowser = true;
+
+    if (needsSourceBrowser) {
+      const storedSourceProfile = (await fileExists(SOURCE_PROFILE_PATH))
+        ? await readJson<SourceProfileBinding>(SOURCE_PROFILE_PATH)
+        : undefined;
+      const serviceProfileName =
+        cleanText(storedSourceProfile?.profileName) || "short-drama-sources";
+      const serviceProfile = await profileManager.ensureProfile(
+        serviceProfileName,
+        "Shared profile for 王牌智媒 and BigSpy",
+        cleanText(storedSourceProfile?.profileId) || undefined,
+      );
+      sourceProfile = serviceProfile;
+      sourceProfileStopped = false;
+      await writeJsonAtomic(SOURCE_PROFILE_PATH, {
+        profileId: serviceProfile.id,
+        profileName: serviceProfile.name || serviceProfileName,
+        updatedAt: new Date().toISOString(),
+      } satisfies SourceProfileBinding);
+      debug(`王牌智媒 / BigSpy 共用 PinchTab profile：${serviceProfile.id}`);
+      serviceApi = await profileManager.startProfile(serviceProfile);
+    }
+
     if (testTitle || testTitles.length) {
       warn("已设置 BigSpy 测试标题：跳过王牌智媒，仅测试 BigSpy");
       selections = [...(testTitle ? [testTitle] : []), ...testTitles].map((title) => ({
           title,
           promotionText: "Test promotion copy",
+        promotionLink: "",
           detailUrl: "",
         }));
-    } else {
+      creativeByTitle.clear();
+    } else if (selections.length < config.automation.dramaSelectionCount) {
+      if (!serviceApi) {
+        throw new AppError("SOURCE_BROWSER_NOT_READY", "王牌智媒浏览器未就绪");
+      }
       const wangTab = await serviceApi.openTab(WANG_HOME_URL);
       try {
-        selections = await selectUnpublishedDramas(
-          wangTab,
-          config.published,
-          options,
-          config.automation.dramaSelectionCount,
-        );
+        try {
+          const additional = await selectUnpublishedDramas(
+            wangTab,
+            config.published,
+            options,
+            config.automation.dramaSelectionCount - selections.length,
+            selections.map((selection) => selection.title),
+          );
+          selections = [...selections, ...additional].slice(
+            0,
+            config.automation.dramaSelectionCount,
+          );
+        } catch (error) {
+          if (
+            selections.length > 0 &&
+            error instanceof AppError &&
+            ["ALL_DRAMAS_PUBLISHED", "DRAMA_PAGE_LIMIT"].includes(error.code)
+          ) {
+            warn(`王牌智媒没有补足目标数量，继续使用缓存资源：${error.message}`);
+          } else {
+            throw error;
+          }
+        }
       } finally {
         await wangTab.close();
       }
     }
 
-    const creativeByTitle = new Map<string, DownloadedCreative[]>();
+    if (!(testTitle || testTitles.length) && selections.length > 0) {
+      await saveSourceResourceCache(
+        sourceCache,
+        selections.map((selection) => ({
+          selection,
+          creatives: creativeByTitle.get(normalizedTitle(selection.title)) || [],
+        })),
+      );
+      debug("王牌智媒短剧文案已写入资源缓存");
+    }
+
+    const cachedByTitle = new Map(
+      cachedResources.map((resource) => [
+        normalizedTitle(resource.selection.title),
+        resource,
+      ]),
+    );
     const pendingSelections: DramaSelection[] = [];
     for (const selection of selections) {
-      const expectedPaths = creativeFilePaths(
-        selection.title,
+      const available = await existingCreativesForSelection(
+        selection,
         config.automation.videosPerDrama,
+        cachedByTitle.get(normalizedTitle(selection.title))?.creatives || [],
       );
-      const available: DownloadedCreative[] = [];
-      for (const filePath of expectedPaths) {
-        if (await fileExists(filePath)) {
-          const info = await stat(filePath);
-          if (info.size > 1024) {
-            available.push({
-              title: selection.title,
-              popularity: 0,
-              videoUrl: "",
-              filePath,
-              detailUrl: "",
-            });
-          }
-        }
-      }
       if (available.length === config.automation.videosPerDrama) {
-        log(
+        debug(
           `复用短剧《${selection.title}》的 ${available.length} 个已下载视频`,
         );
         creativeByTitle.set(normalizedTitle(selection.title), available);
@@ -7567,13 +9557,16 @@ async function main(): Promise<void> {
     }
 
     if (pendingSelections.length > 0) {
-      log("新开一个 BigSpy 标签页处理全部待下载短剧");
+      if (!serviceApi) {
+        throw new AppError("SOURCE_BROWSER_NOT_READY", "BigSpy 浏览器未就绪");
+      }
+      log(`下载视频：${pendingSelections.length} 部短剧`);
       const bigSpyTab = await serviceApi.openTab(BIGSPY_AD_LIBRARY_URL);
       try {
         await ensureBigSpyLogin(bigSpyTab, config.accounts.bigspy, options);
         for (const [index, selection] of pendingSelections.entries()) {
           log(
-            `BigSpy 同一标签页下载短剧（${index + 1}/${pendingSelections.length}）：${selection.title}，每部 ${config.automation.videosPerDrama} 个视频`,
+            `下载 ${index + 1}/${pendingSelections.length}：${selection.title}`,
           );
           try {
             const downloaded = await downloadPopularityCreatives(
@@ -7583,15 +9576,35 @@ async function main(): Promise<void> {
               config.automation.videosPerDrama,
             );
             creativeByTitle.set(normalizedTitle(selection.title), downloaded);
+            if (!(testTitle || testTitles.length)) {
+              await saveSourceResourceCache(
+                sourceCache,
+                selections.map((item) => ({
+                  selection: item,
+                  creatives:
+                    creativeByTitle.get(normalizedTitle(item.title)) || [],
+                })),
+              );
+            }
           } catch (error) {
             const message = (error as Error).message;
             if (
-              /BIGSPY_(NO_RESULTS|INSUFFICIENT_CREATIVES)|未找到短剧|搜索结果未包含目标短剧/i.test(
+              /BIGSPY_(NO_RESULTS|INSUFFICIENT_CREATIVES|DAILY_SEARCH_LIMIT)|未找到短剧|搜索结果未包含目标短剧/i.test(
                 message,
               )
             ) {
               warn(`BigSpy 没有可用视频，跳过短剧“${selection.title}”：${message}`);
               creativeByTitle.set(normalizedTitle(selection.title), []);
+              if (!(testTitle || testTitles.length)) {
+                await saveSourceResourceCache(
+                  sourceCache,
+                  selections.map((item) => ({
+                    selection: item,
+                    creatives:
+                      creativeByTitle.get(normalizedTitle(item.title)) || [],
+                  })),
+                );
+              }
               continue;
             }
             throw error;
@@ -7600,6 +9613,17 @@ async function main(): Promise<void> {
       } finally {
         await bigSpyTab.close();
       }
+    }
+
+    if (!(testTitle || testTitles.length) && selections.length > 0) {
+      await saveSourceResourceCache(
+        sourceCache,
+        selections.map((selection) => ({
+          selection,
+          creatives: creativeByTitle.get(normalizedTitle(selection.title)) || [],
+        })),
+      );
+      debug(`王牌智媒 / BigSpy 资源缓存已更新：${SOURCE_RESOURCE_CACHE_PATH}`);
     }
 
     await stopSourceProfile();
@@ -7624,11 +9648,11 @@ async function main(): Promise<void> {
     }
 
     log(
-      `王牌智媒 / BigSpy 可发布素材准备完成：${batch.length} 个视频`,
+      `资源准备完成：${batch.length} 个视频`,
     );
     for (const [index, item] of batch.entries()) {
       log(
-        `素材 ${index + 1}：${item.selection.title} | 人气 ${item.creative.popularity} | ${item.creative.filePath}`,
+        `队列 ${index + 1}：${item.selection.title} | 人气 ${item.creative.popularity} | ${path.basename(item.creative.filePath)}`,
       );
     }
 
@@ -7637,7 +9661,7 @@ async function main(): Promise<void> {
       config.homepages.length < config.automation.facebookPagesPerAccount;
     if (needsFacebookPlan && !options.prepareOnly) {
       // Config was already validated; this branch documents the safety gate.
-      log("Facebook 主页配置可用");
+      debug("Facebook 主页配置可用");
     }
 
     if (options.prepareOnly) {
@@ -7646,8 +9670,6 @@ async function main(): Promise<void> {
     }
 
     const batchFile = path.join(RUNTIME_DIR, "publish-batch.json");
-    const workerStateDir = path.join(RUNTIME_DIR, "worker-publish-state");
-    await mkdir(workerStateDir, { recursive: true });
     await writeJsonAtomic(batchFile, {
       generatedAt: new Date().toISOString(),
       items: batch,
@@ -7671,33 +9693,27 @@ async function main(): Promise<void> {
       return;
     }
 
-    const workers = await runAccountWorkers(
-      publishableAccounts.map((account) => account.username),
-      config.automation.maxFacebookAccountProcesses,
-      batchFile,
-      workerStateDir,
+    const accountResults = await runFacebookAccountsSequentially(
+      config,
+      runtime,
+      manager,
+      profileManager,
+      publishableAccounts,
+      batch,
       options,
-      async (username) => {
-        const date = currentShanghaiDate();
-        await saveFacebookPublishedDate(ACCOUNTS_PATH, username, date);
-        log(
-          `Facebook 账号发布成功，accounts.json lastPublishedDate 已更新：${username} -> ${date}`,
-        );
-      },
     );
-    await mergeWorkerPublishStates(workerStateDir);
-    const failedWorkers = workers.filter((item) => item.code !== 0);
-    if (failedWorkers.length > 0) {
+    const failedAccounts = accountResults.filter((item) => !item.success);
+    if (failedAccounts.length > 0) {
       throw new AppError(
-        "FACEBOOK_ACCOUNT_WORKERS_FAILED",
-        "至少一个 Facebook 账号子进程发布失败，未写入 published.json",
-        failedWorkers,
+        "FACEBOOK_ACCOUNTS_INCOMPLETE",
+        "至少一个 Facebook 账号发布失败，未写入 published.json",
+        failedAccounts,
       );
     }
     for (const item of batch) {
       await appendPublishedTitle(item.selection.title);
     }
-    log(`全部 Facebook 账号子进程发布完成：${workers.length} 个账号`);
+    section(`发布完成：${accountResults.length} 个账号，${batch.length} 个视频`);
   } finally {
     await stopSourceProfile();
     await runtime.stop();
@@ -7710,12 +9726,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       error instanceof AppError
         ? error
         : new AppError("UNEXPECTED", error instanceof Error ? error.message : String(error));
-    console.error(`\n[${appError.code}] ${appError.message}`);
+    console.error(`\n${logPrefix()}[${appError.code}] ${appError.message}`);
     if (appError.details !== undefined) {
       console.error(
-        typeof appError.details === "string"
-          ? appError.details
-          : JSON.stringify(appError.details, null, 2),
+        `${logPrefix()}${
+          typeof appError.details === "string"
+            ? appError.details
+            : JSON.stringify(appError.details, null, 2)
+        }`,
       );
     }
     process.exitCode = 1;

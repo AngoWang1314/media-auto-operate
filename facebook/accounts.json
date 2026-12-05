@@ -12,23 +12,23 @@
       "username": "61590702594108",
       "password": "YfMmTM1vpB46",
       "2fa": "SVSZCXWMK247PMMNY4WQDXKXWU2CWDFF",
-      "profileId": "",
+      "profileId": "prof_a4c37dda",
       "lastPublishedDate": "",
-      "needVerify": false
+      "needVerify": true
     },
     {
       "username": "61590676255564",
       "password": "i1CPYyPQ3JaR",
       "2fa": "P3FTXCVFU4UT7NQOOCFGBXZ6REPEXGDN",
       "profileId": "prof_7874d10c",
-      "lastPublishedDate": "",
+      "lastPublishedDate": "2026-12-05",
       "needVerify": false
     },
     {
       "username": "61590416946701",
       "password": "klwOnXKQblu4",
       "2fa": "RVDOTMYWJG4EO6AGPJ3ZBV7JHWWLOYKQ",
-      "profileId": "",
+      "profileId": "prof_5da962d8",
       "lastPublishedDate": "",
       "needVerify": false
     },
@@ -36,25 +36,25 @@
       "username": "61593948523793",
       "password": "Homnay08/09/@2026",
       "2fa": "ZMZ2N3SSAVWCIGB7FBZFGF23BKYQWLZP",
-      "profileId": "",
+      "profileId": "prof_4e2f169d",
       "lastPublishedDate": "",
-      "needVerify": false
+      "needVerify": true
     },
     {
       "username": "61596817209115",
       "password": "m1Q8NfPngM2",
       "2fa": "WT7UYSPSQUJPZNZP",
-      "profileId": "",
+      "profileId": "prof_86f10e55",
       "lastPublishedDate": "",
-      "needVerify": false
+      "needVerify": true
     },
     {
       "username": "61594318676788",
       "password": "Homnay08/09/@2026",
       "2fa": "BTCERNGU6SQFA7GY4YNHSRSNBVEMR47Q",
-      "profileId": "",
+      "profileId": "prof_f89fc83e",
       "lastPublishedDate": "",
-      "needVerify": false
+      "needVerify": true
     },
     {
       "username": "61594185356991",
@@ -62,7 +62,7 @@
       "2fa": "LP5JWJDNOKBKVTYV",
       "profileId": "prof_00b34317",
       "lastPublishedDate": "",
-      "needVerify": false
+      "needVerify": true
     }
   ]
 }
