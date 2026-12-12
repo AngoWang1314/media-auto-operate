@@ -8326,6 +8326,99 @@ async function submitCrossPageReel(
   debug(`跨主页 Reel 发布成功：${page.name}`);
 }
 
+type FacebookCopyrightState = "checking" | "passed" | "failed" | "unknown";
+
+async function inspectFacebookCopyrightState(
+  api: PinchTabApi,
+): Promise<FacebookCopyrightState> {
+  return api.evaluate<FacebookCopyrightState>(`(() => {
+    const clean = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
+    const visible = (el) => {
+      if (!el) return false;
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return rect.width > 1 && rect.height > 1 &&
+        style.display !== 'none' && style.visibility !== 'hidden' &&
+        Number(style.opacity || 1) > 0.05;
+    };
+    const composer = document.querySelector('[data-surface="/bizweb:reels_composer"]');
+    const preview = [...document.querySelectorAll(
+      '[data-surface$="lib:bizweb_create_reel:preview"]'
+    )].find((el) =>
+      visible(el) ||
+      [...el.querySelectorAll('span, div, svg')].some(visible)
+    );
+    const scope = preview || composer;
+    if (!scope) return 'unknown';
+    const text = clean(scope.innerText || scope.textContent);
+    const activeProgress = [...scope.querySelectorAll(
+      '[role="progressbar"], [aria-busy="true"]'
+    )].some(visible);
+    const checking =
+      /Checking for copyrighted content|Checking copyright|Vérification des droits d'auteur|版权检查中|正在检查版权/i.test(text) ||
+      activeProgress;
+    if (checking) return 'checking';
+
+    const warningIcon = [...scope.querySelectorAll('svg path')].find((path) => {
+      const icon = path.closest('svg');
+      return visible(icon) &&
+        String(path.getAttribute('d') || '').startsWith('M6.705 1.217');
+    });
+    if (warningIcon) return 'failed';
+
+    const failedText =
+      /Your reel may be blocked|reel may be blocked|found copyrighted content|detected copyrighted content/i.test(text);
+    if (failedText) return 'failed';
+
+    const passed =
+      /Your video is safe to publish|No copyright issues were found|Aucun problème de droits d'auteur|视频可安全发布|未发现版权问题|版权检查通过/i.test(text);
+    if (passed) return 'passed';
+    return 'unknown';
+  })()`);
+}
+
+async function waitForFacebookCopyrightResult(
+  api: PinchTabApi,
+  page: FacebookPage,
+): Promise<"passed" | "failed"> {
+  const startedAt = Date.now();
+  const deadline = startedAt + 600_000;
+  let unknownSince = 0;
+  let candidate: FacebookCopyrightState = "unknown";
+  let candidateSince = startedAt;
+  while (Date.now() < deadline) {
+    const state = await inspectFacebookCopyrightState(api);
+    const now = Date.now();
+    if (state !== candidate) {
+      candidate = state;
+      candidateSince = now;
+    }
+    if (state === "checking") {
+      unknownSince = 0;
+    } else if (state === "unknown") {
+      unknownSince ||= now;
+      if (now - unknownSince >= 90_000) {
+        throw new AppError(
+          "FACEBOOK_COPYRIGHT_STATE_UNKNOWN",
+          `Facebook 版权状态 90 秒内无法识别（${page.name}）`,
+        );
+      }
+    } else if (state === "failed" && now - candidateSince >= 3_000) {
+      throw new AppError(
+        "FACEBOOK_COPYRIGHT_REJECTED",
+        `Facebook 版权检测未通过（${page.name}）`,
+      );
+    } else if (state === "passed" && now - candidateSince >= 2_000) {
+      return "passed";
+    }
+    await sleep(500);
+  }
+  throw new AppError(
+    "FACEBOOK_COPYRIGHT_STATE_TIMEOUT",
+    `Facebook 版权检测 10 分钟仍未得到结果（${page.name}）`,
+  );
+}
+
 interface CrossPagePublishContext {
   businessUrl?: string;
 }
@@ -8487,36 +8580,7 @@ async function publishCrossPageItem(
       "跨主页 Reel 视频上传完成",
     );
     log("视频上传完成，等待版权检测");
-    await suiteApi.waitForExpression(
-      `(() => {
-        const text = (document.body?.innerText || '')
-          .replace(/\\s+/g, ' ')
-          .trim();
-        const checking =
-          /Checking for copyrighted content|Checking copyright|Vérification des droits d'auteur|版权检查中|正在检查版权/i.test(text);
-        const passed =
-          /Your video is safe to publish|No copyright issues were found|Aucun problème de droits d'auteur|视频可安全发布|未发现版权问题|版权检查通过/i.test(text);
-        const failed =
-          /(found|detected).*copyrighted content|copyrighted content.*(found|detected)|copyright (issues?|claim)|may contain copyrighted content|your reel may be blocked|reel may be blocked|video (is|was) (blocked|restricted)|unable to publish.*copyright|版权.*(问题|违规|无法发布)|检测到.*版权/i.test(text);
-        return passed || (failed && !checking);
-      })()`,
-      600_000,
-      `跨主页 Reel 版权检测结果（${primaryPage.name}）`,
-    );
-    const copyrightRejected = await suiteApi.evaluate<boolean>(`(() => {
-      const text = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
-      const passed =
-        /Your video is safe to publish|No copyright issues were found|Aucun problème de droits d'auteur|视频可安全发布|未发现版权问题|版权检查通过/i.test(text);
-      const failed =
-        /(found|detected).*copyrighted content|copyrighted content.*(found|detected)|copyright (issues?|claim)|may contain copyrighted content|your reel may be blocked|reel may be blocked|video (is|was) (blocked|restricted)|unable to publish.*copyright|版权.*(问题|违规|无法发布)|检测到.*版权/i.test(text);
-      return failed && !passed;
-    })()`);
-    if (copyrightRejected) {
-      throw new AppError(
-        "FACEBOOK_COPYRIGHT_REJECTED",
-        `Facebook 版权检测未通过（${primaryPage.name}）`,
-      );
-    }
+    await waitForFacebookCopyrightResult(suiteApi, primaryPage);
     log("版权检测已通过");
     await fillBulkUploadDescription(
       suiteApi,
