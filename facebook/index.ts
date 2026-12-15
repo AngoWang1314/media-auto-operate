@@ -3782,6 +3782,36 @@ async function extractPromotion(api: PinchTabApi): Promise<{
   return { title, ...data, detailUrl };
 }
 
+async function extractWangFirstEpisodeVideoUrl(
+  api: PinchTabApi,
+): Promise<string> {
+  await api.waitForExpression(
+    `(() => {
+      const video = document.querySelector('video[mediatype="video"]') ||
+        document.querySelector('video');
+      const src = video?.currentSrc || video?.src ||
+        video?.querySelector('source')?.src || '';
+      return /^https?:\\/\\//i.test(src);
+    })()`,
+    30_000,
+    "王牌智媒第一集视频地址",
+  );
+  const url = await api.evaluate<string | null>(`(() => {
+    const video = document.querySelector('video[mediatype="video"]') ||
+      document.querySelector('video');
+    const src = video?.currentSrc || video?.src ||
+      video?.querySelector('source')?.src || '';
+    return /^https?:\\/\\//i.test(src) ? src : null;
+  })()`);
+  if (!url) {
+    throw new AppError(
+      "WANG_FIRST_EPISODE_VIDEO_NOT_FOUND",
+      "王牌智媒任务详情中找不到第一集视频地址",
+    );
+  }
+  return url;
+}
+
 async function selectUnpublishedDramas(
   api: PinchTabApi,
   published: string[],
@@ -9027,7 +9057,7 @@ async function runFacebookPublishing(
           if (isFacebookCopyrightRejected(error)) {
             copyrightSkippedTitles.add(item.selection.title);
             warn(
-              `版权检测未通过，跳过视频并继续下一个：${item.selection.title}`,
+              `版权检测未通过，跳过视频：${item.selection.title}`,
             );
             continue;
           }
@@ -9482,9 +9512,13 @@ async function runFacebookAccountsSequentially(
       const date = currentShanghaiDate();
       if (publishResult.publishedTitles.length > 0) {
         await saveFacebookPublishedDate(ACCOUNTS_PATH, account.username, date);
-        log(`账号发布成功（${date}）`);
+        log(
+          `账号 ${account.username} 发布完成（${date}）：成功 ${publishResult.publishedTitles.length} 个，版权跳过 ${publishResult.copyrightSkippedTitles.length} 个`,
+        );
       } else {
-        log(`账号 ${account.username} 本次没有成功发布的视频`);
+        log(
+          `账号 ${account.username} 本次没有成功发布的视频：版权跳过 ${publishResult.copyrightSkippedTitles.length} 个`,
+        );
       }
       results.push({
         username: account.username,
@@ -9864,7 +9898,7 @@ async function main(): Promise<void> {
     sourceProfileStopped = true;
     await profileManager.stopProfile(sourceProfile);
     serviceApi = undefined;
-    debug(`王牌智媒 / BigSpy profile 已停止：${sourceProfile.name || sourceProfile.id}`);
+    debug(`素材采集 profile 已停止：${sourceProfile.name || sourceProfile.id}`);
   };
 
   try {
@@ -9935,7 +9969,7 @@ async function main(): Promise<void> {
         cleanText(storedSourceProfile?.profileName) || "short-drama-sources";
       const serviceProfile = await profileManager.ensureProfile(
         serviceProfileName,
-        "Shared profile for 王牌智媒 and BigSpy",
+        "Shared profile for short-drama source collection",
         cleanText(storedSourceProfile?.profileId) || undefined,
       );
       sourceProfile = serviceProfile;
@@ -9945,7 +9979,7 @@ async function main(): Promise<void> {
         profileName: serviceProfile.name || serviceProfileName,
         updatedAt: new Date().toISOString(),
       } satisfies SourceProfileBinding);
-      debug(`王牌智媒 / BigSpy 共用 PinchTab profile：${serviceProfile.id}`);
+      debug(`素材采集 PinchTab profile：${serviceProfile.id}`);
       serviceApi = await profileManager.startProfile(serviceProfile);
     }
 
@@ -10000,17 +10034,19 @@ async function main(): Promise<void> {
       }
     } else if (needsSourceBrowser && selections.length < targetDramaCount) {
       if (!serviceApi) {
-        throw new AppError("SOURCE_BROWSER_NOT_READY", "王牌智媒 / BigSpy 浏览器未就绪");
+        throw new AppError("SOURCE_BROWSER_NOT_READY", "王牌智媒浏览器未就绪");
+      }
+      if (videosPerDrama !== 1) {
+        throw new AppError(
+          "WANG_FIRST_EPISODE_SINGLE_ONLY",
+          `从王牌下载第一集时 videosPerDrama 必须为 1，当前为 ${videosPerDrama}`,
+        );
       }
 
-      // 王牌和 BigSpy 各自保留一个标签页。每选中一个王牌候选，
-      // 立即在 BigSpy 校验并下载；失败后再回王牌继续补选。
-      // 复用 PinchTab 启动 profile 时创建的初始 about:blank tab。
+      // 王牌详情页默认播放第一集，直接读取 video 的 MP4 地址下载。
       const wangTab = serviceApi;
-      const bigSpyTab = await serviceApi.openTab(BIGSPY_AD_LIBRARY_URL);
       let sourceCollectionCompleted = false;
       try {
-        await ensureBigSpyLogin(bigSpyTab, config.accounts.bigspy, options);
         const blockedTitles = new Set(
           selections.map((selection) => normalizedTitle(selection.title)),
         );
@@ -10045,31 +10081,35 @@ async function main(): Promise<void> {
           if (blockedTitles.has(candidateKey)) continue;
           blockedTitles.add(candidateKey);
           log(
-            `王牌候选 ${candidateIndex}，BigSpy 校验 ${selections.length + 1}/${targetDramaCount}：${candidate.title}`,
+            `王牌候选 ${candidateIndex}，下载第一集 ${selections.length + 1}/${targetDramaCount}：${candidate.title}`,
           );
 
+          let candidateAccepted = false;
           try {
-            const downloaded = await downloadPopularityCreatives(
-              bigSpyTab,
-              candidate,
-              options,
-              videosPerDrama,
-            );
-            if (downloaded.length !== videosPerDrama) {
-              throw new AppError(
-                "BIGSPY_INSUFFICIENT_CREATIVES",
-                `BigSpy 没有足够的有效素材：${candidate.title}`,
-              );
+            const filePath = creativeFilePaths(candidate.title, 1)[0];
+            let downloaded = await existingCreativesForSelection(candidate, 1);
+            if (downloaded.length === 0) {
+              const videoUrl = await extractWangFirstEpisodeVideoUrl(wangTab);
+              await wangTab.download(videoUrl, filePath);
+              downloaded = [{
+                title: candidate.title,
+                popularity: 0,
+                videoUrl,
+                filePath,
+                detailUrl: candidate.detailUrl,
+              }];
+            } else {
+              debug(`复用已下载的王牌第一集：${candidate.title}`);
             }
             const verified = await existingCreativesForSelection(
               candidate,
-              videosPerDrama,
+              1,
               downloaded,
             );
-            if (verified.length !== videosPerDrama) {
+            if (verified.length !== 1) {
               throw new AppError(
-                "BIGSPY_INSUFFICIENT_CREATIVES",
-                `BigSpy 下载文件未完整落盘：${candidate.title}`,
+                "WANG_FIRST_EPISODE_INCOMPLETE",
+                `王牌第一集下载文件未完整落盘：${candidate.title}`,
               );
             }
             selections.push(candidate);
@@ -10081,36 +10121,28 @@ async function main(): Promise<void> {
                 creatives:
                   creativeByTitle.get(normalizedTitle(selection.title)) || [],
               })),
-              videosPerDrama,
+              1,
             );
             log(
               `素材已确认 ${selections.length}/${targetDramaCount}：${candidate.title}`,
             );
+            candidateAccepted = true;
           } catch (error) {
             const message = (error as Error).message;
-            const errorCode = error instanceof AppError ? error.code : "";
-            if (errorCode === "BIGSPY_DAILY_SEARCH_LIMIT" || /今日搜索次数已用完/.test(message)) {
-              warn(`BigSpy 今日搜索次数已用完，停止补选：${candidate.title}`);
-              break;
-            }
-            if (errorCode.startsWith("BIGSPY_") || /BigSpy/i.test(message)) {
-              warn(`BigSpy 单条素材失败，已重置并返回王牌继续：${candidate.title}（${message}）`);
-              await bigSpyTab.navigate(BIGSPY_AD_LIBRARY_URL).catch(() => undefined);
-              await ensureBigSpyLogin(bigSpyTab, config.accounts.bigspy, options)
-                .catch(() => undefined);
-              await returnToWangTaskCenter(wangTab);
-              continue;
-            }
-            throw error;
+            warn(`王牌第一集下载失败，返回任务中心继续：${candidate.title}（${message}）`);
+            await returnToWangTaskCenter(wangTab).catch(() => undefined);
+            continue;
+          }
+          if (candidateAccepted && selections.length < targetDramaCount) {
+            await returnToWangTaskCenter(wangTab);
           }
         }
         sourceCollectionCompleted = true;
       } finally {
         if (sourceCollectionCompleted) {
-          await bigSpyTab.close().catch(() => undefined);
           await wangTab.close().catch(() => undefined);
         } else {
-          debug("王牌智媒 / BigSpy 采集异常，保留当前标签页");
+          debug("王牌智媒采集异常，保留当前标签页");
         }
       }
     }
@@ -10124,9 +10156,9 @@ async function main(): Promise<void> {
         })),
         videosPerDrama,
       );
-      debug(`王牌智媒 / BigSpy 有效资源缓存已更新：${SOURCE_RESOURCE_CACHE_PATH}`);
+      debug(`王牌智媒有效资源缓存已更新：${SOURCE_RESOURCE_CACHE_PATH}`);
       if (selections.length === 0) {
-        log("本次没有确认到包含实际视频的可用素材，已清理无效资源缓存");
+        log("本次没有确认到包含实际视频的可用素材");
       }
       if (needsSourceBrowser && selections.length < targetDramaCount) {
         warn(
