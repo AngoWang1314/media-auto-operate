@@ -2786,13 +2786,6 @@ function isFacebookHumanVerificationTimeout(error: unknown): boolean {
   );
 }
 
-function isFacebookCopyrightRejected(error: unknown): boolean {
-  return (
-    error instanceof AppError &&
-    error.code === "FACEBOOK_COPYRIGHT_REJECTED"
-  );
-}
-
 function shanghaiDateString(date: Date): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Shanghai",
@@ -8000,99 +7993,6 @@ async function submitCrossPageReel(
   debug(`跨主页 Reel 发布成功：${page.name}`);
 }
 
-type FacebookCopyrightState = "checking" | "passed" | "failed" | "unknown";
-
-async function inspectFacebookCopyrightState(
-  api: PinchTabApi,
-): Promise<FacebookCopyrightState> {
-  return api.evaluate<FacebookCopyrightState>(`(() => {
-    const clean = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
-    const visible = (el) => {
-      if (!el) return false;
-      const rect = el.getBoundingClientRect();
-      const style = getComputedStyle(el);
-      return rect.width > 1 && rect.height > 1 &&
-        style.display !== 'none' && style.visibility !== 'hidden' &&
-        Number(style.opacity || 1) > 0.05;
-    };
-    const composer = document.querySelector('[data-surface="/bizweb:reels_composer"]');
-    const preview = [...document.querySelectorAll(
-      '[data-surface$="lib:bizweb_create_reel:preview"]'
-    )].find((el) =>
-      visible(el) ||
-      [...el.querySelectorAll('span, div, svg')].some(visible)
-    );
-    const scope = preview || composer;
-    if (!scope) return 'unknown';
-    const text = clean(scope.innerText || scope.textContent);
-    const activeProgress = [...scope.querySelectorAll(
-      '[role="progressbar"], [aria-busy="true"]'
-    )].some(visible);
-    const checking =
-      /Checking for copyrighted content|Checking copyright|Vérification des droits d'auteur|版权检查中|正在检查版权/i.test(text) ||
-      activeProgress;
-    if (checking) return 'checking';
-
-    const warningIcon = [...scope.querySelectorAll('svg path')].find((path) => {
-      const icon = path.closest('svg');
-      return visible(icon) &&
-        String(path.getAttribute('d') || '').startsWith('M6.705 1.217');
-    });
-    if (warningIcon) return 'failed';
-
-    const failedText =
-      /Your reel may be blocked|reel may be blocked|found copyrighted content|detected copyrighted content/i.test(text);
-    if (failedText) return 'failed';
-
-    const passed =
-      /Your video is safe to publish|No copyright issues were found|Aucun problème de droits d'auteur|视频可安全发布|未发现版权问题|版权检查通过/i.test(text);
-    if (passed) return 'passed';
-    return 'unknown';
-  })()`);
-}
-
-async function waitForFacebookCopyrightResult(
-  api: PinchTabApi,
-  page: FacebookPage,
-): Promise<"passed" | "failed"> {
-  const startedAt = Date.now();
-  const deadline = startedAt + 600_000;
-  let unknownSince = 0;
-  let candidate: FacebookCopyrightState = "unknown";
-  let candidateSince = startedAt;
-  while (Date.now() < deadline) {
-    const state = await inspectFacebookCopyrightState(api);
-    const now = Date.now();
-    if (state !== candidate) {
-      candidate = state;
-      candidateSince = now;
-    }
-    if (state === "checking") {
-      unknownSince = 0;
-    } else if (state === "unknown") {
-      unknownSince ||= now;
-      if (now - unknownSince >= 90_000) {
-        throw new AppError(
-          "FACEBOOK_COPYRIGHT_STATE_UNKNOWN",
-          `Facebook 版权状态 90 秒内无法识别（${page.name}）`,
-        );
-      }
-    } else if (state === "failed" && now - candidateSince >= 3_000) {
-      throw new AppError(
-        "FACEBOOK_COPYRIGHT_REJECTED",
-        `Facebook 版权检测未通过（${page.name}）`,
-      );
-    } else if (state === "passed" && now - candidateSince >= 2_000) {
-      return "passed";
-    }
-    await sleep(500);
-  }
-  throw new AppError(
-    "FACEBOOK_COPYRIGHT_STATE_TIMEOUT",
-    `Facebook 版权检测 10 分钟仍未得到结果（${page.name}）`,
-  );
-}
-
 interface CrossPagePublishContext {
   businessUrl?: string;
 }
@@ -8252,19 +8152,11 @@ async function publishCrossPageItem(
       900_000,
       "跨主页 Reel 视频上传完成",
     );
-    log("视频上传完成，等待版权检测");
-    await waitForFacebookCopyrightResult(suiteApi, primaryPage);
-    log("版权检测已通过");
+    log("视频上传完成，填写视频描述");
     await fillReelDescription(suiteApi, facebookReelDescription(item.selection));
     log("视频描述已填写");
     await submitCrossPageReel(suiteApi, primaryPage, onSubmitted);
     closeComposer = true;
-  } catch (error) {
-    if (isFacebookCopyrightRejected(error)) {
-      closeComposer = true;
-      debug(`版权检测失败，关闭 composer 标签：${primaryPage.name}`);
-    }
-    throw error;
   } finally {
     if (closeComposer) await suiteApi.close().catch(() => undefined);
   }
@@ -8539,7 +8431,6 @@ async function runFacebookPublishing(
   appendPublished = true,
 ): Promise<{
   publishedTitles: string[];
-  copyrightSkippedTitles: string[];
 }> {
   if (!options.confirmPublish) {
     throw new AppError(
@@ -8557,7 +8448,6 @@ async function runFacebookPublishing(
   let humanVerificationTimedOut = false;
   const failures: Array<Record<string, unknown>> = [];
   const publishedTitles = new Set<string>();
-  const copyrightSkippedTitles = new Set<string>();
 
   const selectedAccounts = accountFilter
     ? accounts.facebook.filter((account) => account.username === accountFilter)
@@ -8678,13 +8568,6 @@ async function runFacebookPublishing(
           const crossPageUncertain =
             error instanceof AppError &&
             error.code === "META_CROSSPAGE_PUBLISH_UNCERTAIN";
-          if (isFacebookCopyrightRejected(error)) {
-            copyrightSkippedTitles.add(item.selection.title);
-            warn(
-              `版权检测未通过，跳过视频：${item.selection.title}`,
-            );
-            continue;
-          }
           completed = false;
           if (isFacebookHumanVerificationTimeout(error)) {
             humanVerificationTimedOut = true;
@@ -8709,7 +8592,6 @@ async function runFacebookPublishing(
       }
     } catch (error) {
       completed = false;
-      if (isFacebookCopyrightRejected(error)) throw error;
       if (isFacebookHumanVerificationTimeout(error)) {
         humanVerificationTimedOut = true;
         await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
@@ -8765,7 +8647,6 @@ async function runFacebookPublishing(
   }
   return {
     publishedTitles: [...publishedTitles],
-    copyrightSkippedTitles: [...copyrightSkippedTitles],
   };
 }
 
@@ -9054,20 +8935,16 @@ async function runFacebookAccountsSequentially(
   success: boolean;
   error?: string;
   humanVerificationTimeout?: boolean;
-  copyrightRejected?: boolean;
   requiresVerification?: boolean;
   publishedTitles?: string[];
-  copyrightSkippedTitles?: string[];
 }>> {
   const results: Array<{
     username: string;
     success: boolean;
     error?: string;
     humanVerificationTimeout?: boolean;
-    copyrightRejected?: boolean;
     requiresVerification?: boolean;
     publishedTitles?: string[];
-    copyrightSkippedTitles?: string[];
   }> = [];
   const publishState = await loadPublishState();
   const pagesCache = (await fileExists(FACEBOOK_PAGES_CACHE_PATH))
@@ -9138,22 +9015,18 @@ async function runFacebookAccountsSequentially(
       if (publishResult.publishedTitles.length > 0) {
         await saveFacebookPublishedDate(ACCOUNTS_PATH, account.username, date);
         log(
-          `账号 ${account.username} 发布完成（${date}）：成功 ${publishResult.publishedTitles.length} 个，版权跳过 ${publishResult.copyrightSkippedTitles.length} 个`,
+          `账号 ${account.username} 发布完成（${date}）：成功 ${publishResult.publishedTitles.length} 个`,
         );
       } else {
-        log(
-          `账号 ${account.username} 本次没有成功发布的视频：版权跳过 ${publishResult.copyrightSkippedTitles.length} 个`,
-        );
+        log(`账号 ${account.username} 本次没有成功发布的视频`);
       }
       results.push({
         username: account.username,
         success: true,
         publishedTitles: publishResult.publishedTitles,
-        copyrightSkippedTitles: publishResult.copyrightSkippedTitles,
       });
     } catch (error) {
       const humanVerificationTimeout = isFacebookHumanVerificationTimeout(error);
-      const copyrightRejected = isFacebookCopyrightRejected(error);
       const requiresVerification = humanVerificationTimeout;
       if (requiresVerification) {
         await saveFacebookNeedVerify(ACCOUNTS_PATH, account.username, true).catch(
@@ -9166,10 +9039,6 @@ async function runFacebookAccountsSequentially(
         warn(
           `账号 ${account.username} 人工校验超时，已标记 needVerify=true 并关闭当前浏览器现场`,
         );
-      } else if (copyrightRejected) {
-        warn(
-          `账号 ${account.username} 的版权错误未在视频级处理，关闭 profile 并继续下一个账号`,
-        );
       }
       const message = (error as Error).message;
       warn(`Facebook 账号发布失败 ${account.username}：${message}`);
@@ -9178,10 +9047,9 @@ async function runFacebookAccountsSequentially(
         success: false,
         error: message,
         humanVerificationTimeout,
-        copyrightRejected,
         requiresVerification,
       });
-      preserveScene = !requiresVerification && !copyrightRejected;
+      preserveScene = !requiresVerification;
     } finally {
       if (profile && !preserveScene) {
         try {
@@ -9728,16 +9596,9 @@ async function main(): Promise<void> {
         (item) => !item.requiresVerification,
       );
       if (scriptFailures.length === 0) {
-        const humanVerificationFailure = failedAccounts.some(
-          (item) => item.humanVerificationTimeout,
-        );
         throw new AppError(
-          humanVerificationFailure
-            ? "FACEBOOK_HUMAN_VERIFICATION_TIMEOUT"
-            : "FACEBOOK_ACCOUNTS_NEED_VERIFICATION",
-          humanVerificationFailure
-            ? `Facebook 人工校验超过 ${FACEBOOK_HUMAN_VERIFICATION_TIMEOUT_SECONDS} 秒未完成，相关账号已标记 needVerify=true`
-            : "版权检测未通过的账号已标记 needVerify=true，profiles 已关闭",
+          "FACEBOOK_HUMAN_VERIFICATION_TIMEOUT",
+          `Facebook 人工校验超过 ${FACEBOOK_HUMAN_VERIFICATION_TIMEOUT_SECONDS} 秒未完成，相关账号已标记 needVerify=true`,
           failedAccounts,
         );
       }
@@ -9755,17 +9616,8 @@ async function main(): Promise<void> {
     for (const title of completedTitles) {
       await appendPublishedTitle(title);
     }
-    const skippedTitles = [
-      ...new Set(
-        accountResults.flatMap((item) => item.copyrightSkippedTitles || []),
-      ),
-    ];
     section(
-      `发布完成：${accountResults.length} 个账号，${completedTitles.length} 个视频${
-        skippedTitles.length > 0
-          ? `；版权跳过 ${skippedTitles.length} 个：${skippedTitles.join(" / ")}`
-          : ""
-      }`,
+      `发布完成：${accountResults.length} 个账号，${completedTitles.length} 个视频`,
     );
   } catch (error) {
     preserveFailureScene = !isFacebookHumanVerificationTimeout(error);
