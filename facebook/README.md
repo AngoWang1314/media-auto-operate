@@ -1,6 +1,6 @@
 # Facebook 短剧推广自动发布
 
-脚本入口是 `index.ts`，通过 PinchTab 本地 HTTP API 操作独立 Chrome
+脚本入口是 `publish.ts`，通过 PinchTab 本地 HTTP API 操作独立 Chrome
 profile。凭证从 `accounts.json` 读取，不会作为命令行参数传给 PinchTab，
 也不会打印到日志。
 
@@ -48,7 +48,8 @@ npm run prepare
 PinchTab 管理服务独立运行。先打开一个终端保持服务运行：
 
 ```powershell
-npm run start
+cd E:\codes\media-auto-operate
+node start-pinchtab.js
 ```
 
 再打开另一个终端执行发布：
@@ -57,12 +58,19 @@ npm run start
 npm run publish
 ```
 
+指定本次所有 profile 的代理出口：
+
+```powershell
+npm run publish -- --proxy=SG
+```
+
 `npm run publish` 只复用已运行的 PinchTab；未启动时会直接提示先执行
-`npm run start`，不会自行启动或关闭 PinchTab 管理服务。
+`node start-pinchtab.js`，不会自行启动或关闭 PinchTab 管理服务。
 
 Facebook、王牌智媒和 BigSpy 的 profile 浏览器由独立运行的 PinchTab 管理服务
-启动。`index.ts` 通过 `/profiles/:id/start` 申请 profile，并通过互斥状态保证
-同一时间只启动一个账号的 profile。
+管理。传入 `--proxy` 时通过 Clash 的 `Browser-Dynamic` 选择组切换出口，再由
+PinchTab 原生启动 profile，不改变账号与 profile 的绑定。账号 profile 仍严格
+串行启动。
 
 `npm run prepare` 只登录王牌智媒和 BigSpy，连续选取 3 个未发布短剧、
 取推广文案并下载视频。
@@ -75,8 +83,9 @@ Facebook、王牌智媒和 BigSpy 的 profile 浏览器由独立运行的 PinchT
 Facebook TOTP 验证码由 Node.js 在本地计算，支持 Base32 密钥和完整的
 `otpauth://totp/...` URI，不再打开第三方验证码网站。
 
-王牌智媒/BigSpy 的共享 profileId 保存在 `source-profile.json`，后续运行优先
-读取该文件复用。Facebook 每个账号的 profileId 保存在 `accounts.json` 对应
+王牌智媒/BigSpy 的 profile 名称从 `config.json` 的 `sourceProfileName` 读取，
+运行后生成的 profileId 绑定保存在 `../video/source-profile.json`。Facebook
+每个账号的 profileId 保存在 `accounts.json` 对应
 账号记录中，脚本登录成功后会再次写回绑定。
 
 王牌智媒和 BigSpy 完成本次视频下载后会立即停止共用 profile 的浏览器实例，
@@ -98,17 +107,17 @@ Facebook 账号严格串行处理，不再启动并发账号 worker。一个账�
 BigSpy 只读取搜索结果第一页，按“人气值”选择最高的一条，不翻页。若出现
 “今日搜索次数已用完”，脚本会关闭提示并继续使用当前第一页结果。
 
-`npm run publish` 等价于 `node --experimental-strip-types index.ts --yes`，
+`npm run publish` 等价于 `node --experimental-strip-types publish.ts --yes`，
 会创建 Facebook profile、按需登录账号、自动补齐到 5 个随机主页并发布视频。
 发布前请核对选中的短剧和视频。
 
 重新执行 `npm run publish` 时，脚本会先查找仍在运行的旧
-`index.ts --yes` 主进程，并按进程树强制关闭，等待 1 秒后再启动新的运行。
+`publish.ts --yes` 主进程，并按进程树强制关闭，等待 1 秒后再启动新的运行。
 随后还会通过 PinchTab 关闭当前项目关联的所有 Facebook 和源站 profile
-实例；只匹配 `accounts.json` 与 `source-profile.json` 中的 profile，不影响
+实例；只匹配 `accounts.json` 与 `../video/source-profile.json` 中的 profile，不影响
 其他项目的 profile。
 如果 PinchTab 注册状态失效、实例接口无法关闭，启动流程还会按
-`--user-data-dir=<当前项目>\.pinchtab\profiles\...` 精确查找 Chrome 主进程，
+`--user-data-dir=<上级目录>\.pinchtab\profiles\...` 精确查找 Chrome 主进程，
 并连同其子进程树强制清理。
 
 未登录时会直接使用 `accounts.json` 中的账号登录，不需要额外参数。出现
@@ -145,8 +154,8 @@ Facebook 登录态会先通过首页头像菜单判断；只有首页实际进�
 - 跨主页发布完成后如出现 `Done`，点击后等待 3 秒再关闭 Business Suite 标签。
 - 页面跳转、身份切换、编辑器加载和描述写入都优先轮询实际 DOM 内容；内容
   就绪后立即继续，仅在点击节奏和上传检查等必要位置保留短延迟。
-- 全部主页成功后才把英文短剧名追加到 `videos/published.json`。
-- 中途失败时，已完成的主页写入 `videos/publish-state.json`。重跑不会重复
+- 全部主页成功后才把英文短剧名追加到 `published.json`。
+- 中途失败时，已完成的主页写入 `publish-state.json`。重跑不会重复
   发布已经成功的主页。
 - profile Chrome 如果在 CDP 就绪前退出，脚本会立即结束当前账号，
   不会继续启动下一个账号的 profile。
@@ -162,12 +171,12 @@ Facebook 登录态会先通过首页头像菜单判断；只有首页实际进�
 - BigSpy 创意详情：`button[aria-label="创意详情"]`
 - BigSpy 视频源：详情弹窗内 `<video>`
 
-视频下载先尝试从 BigSpy 的 CDN URL 流式写入 `videos/`，网络中断时使用
+视频下载先尝试从 BigSpy 的 CDN URL 流式写入 `../video/wangpaizhimei/`，网络中断时使用
 `.part` 文件和 HTTP Range 断点续传；下载完整后才重命名为 `.mp4`。
 
 Facebook 页面会因语言、账号和 A/B 测试变化。脚本使用“语义文字 +
 字段标签 + DOM 路径”的多层回退；若 Facebook 改版，可在可见 Chrome 中观察
-当前页面，再更新 `index.ts` 中对应的选择器。
+当前页面，再更新 `publish.ts` 中对应的选择器。
 
 若创建主页时 Facebook 要求真人验证或自拍视频，脚本不会尝试绕过或等待，
 而是立即停止当前账号处理。请更换 Facebook 账号后重试。
@@ -190,5 +199,5 @@ Facebook 页面会因语言、账号和 A/B 测试变化。脚本使用“语义
 
 短剧数量固定为 3 个，主页目标数量固定为 5 个，均不需要通过命令行传入。
 
-运行日志写入 `logs/`，PinchTab profile 和浏览器状态写入 `.pinchtab/`。
+运行日志写入 `logs/`，PinchTab profile 和浏览器状态写入上级共享目录 `.pinchtab/`。
 不要把这两个目录或视频素材提交到公开仓库。

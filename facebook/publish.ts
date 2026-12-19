@@ -8,7 +8,7 @@
  */
 
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { createReadStream, createWriteStream } from "node:fs";
+import { accessSync, createWriteStream } from "node:fs";
 import {
   access,
   appendFile,
@@ -26,23 +26,34 @@ import {
 import { constants as fsConstants } from "node:fs";
 import { createHash, createHmac, randomInt } from "node:crypto";
 import path from "node:path";
-import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import {
+  downloadVideoFromWangpaizhimei,
+  extractWangpaizhimeiFirstEpisodeVideoUrl,
+} from "../video/download-from-wangpaizhimei.ts";
+import {
+  assertProxyPortListening,
+  DYNAMIC_PROXY_PORT,
+  loadProxyRegions,
+  ProxyPortNotReadyError,
+  selectProxyRegion,
+  type ProxyRegion,
+} from "../proxy/regions.ts";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(SCRIPT_DIR, "..");
 const ACCOUNTS_PATH = path.join(SCRIPT_DIR, "accounts.json");
 const HOMEPAGES_PATH = path.join(SCRIPT_DIR, "homepages.json");
 const AUTOMATION_CONFIG_PATH = path.join(SCRIPT_DIR, "config.json");
-const VIDEOS_DIR = path.join(SCRIPT_DIR, "videos");
-const PUBLISHED_PATH = path.join(VIDEOS_DIR, "published.json");
-const SOURCE_RESOURCE_CACHE_PATH = path.join(VIDEOS_DIR, "source-cache.json");
+const VIDEOS_DIR = path.join(PROJECT_ROOT, "video", "wangpaizhimei");
+const PUBLISHED_PATH = path.join(SCRIPT_DIR, "published.json");
+const SOURCE_RESOURCE_CACHE_PATH = path.join(SCRIPT_DIR, "source-cache.json");
 const PUBLISH_STATE_PATH = process.env.PINCHTAB_PUBLISH_STATE_PATH
   ? path.resolve(process.env.PINCHTAB_PUBLISH_STATE_PATH)
-  : path.join(VIDEOS_DIR, "publish-state.json");
-const SOURCE_PROFILE_PATH = path.join(SCRIPT_DIR, "source-profile.json");
+  : path.join(SCRIPT_DIR, "publish-state.json");
+const SOURCE_PROFILE_PATH = path.join(VIDEOS_DIR, "source-profile.json");
 const FACEBOOK_LOGO_PATH = path.join(SCRIPT_DIR, "logo.jpg");
-const RUNTIME_DIR = path.join(SCRIPT_DIR, ".pinchtab");
+const RUNTIME_DIR = path.join(PROJECT_ROOT, ".pinchtab");
 const RUNTIME_CONFIG_PATH = path.join(RUNTIME_DIR, "config.json");
 const PROFILE_INSTANCES_PATH = path.join(RUNTIME_DIR, "profile-instances.json");
 const FACEBOOK_PAGES_CACHE_PATH = path.join(RUNTIME_DIR, "facebook-pages-cache.json");
@@ -92,11 +103,7 @@ const FACEBOOK_HUMAN_VERIFICATION_LOG_INTERVAL_MS = 30_000;
 const PROFILE_START_TIMEOUT_MS = 90_000;
 const PERSISTED_INSTANCE_PROBE_TIMEOUT_MS = 12_000;
 const BIGSPY_DETAIL_TIMEOUT_MS = 180_000;
-const BIGSPY_RESULT_TIMEOUT_MS = 120_000;
 const BIGSPY_SEARCH_OUTCOME_TIMEOUT_MS = 30_000;
-const VIDEO_DOWNLOAD_CHUNK_SIZE = 16 * 1024 * 1024;
-const VIDEO_DOWNLOAD_CONCURRENCY = 6;
-const VIDEO_DOWNLOAD_CHUNK_RETRIES = 4;
 const FACEBOOK_PAGES_URL =
   "https://www.facebook.com/pages/?category=your_pages&ref=bookmarks";
 interface WangAccount {
@@ -133,6 +140,7 @@ interface HomepageDraft {
 }
 
 interface AutomationConfig {
+  sourceProfileName: string;
   dramaSelectionCount: number;
   videosPerDrama: number;
   facebookPagesPerAccount: number;
@@ -192,6 +200,7 @@ interface SourceProfileBinding {
 interface ProfileSummary {
   id: string;
   name: string;
+  path?: string;
   [key: string]: unknown;
 }
 
@@ -222,13 +231,13 @@ interface CliOptions {
   checkConfig: boolean;
   facebookCheck: boolean;
   facebookCheckAccount?: string;
-  facebookProbeAccount?: string;
   prepareOnly: boolean;
   confirmPublish: boolean;
   startPinchTab: boolean;
   externalPinchTab: boolean;
   headed: boolean;
-  manualLogin: boolean;
+  proxyCode?: string;
+  proxyRegion?: ProxyRegion;
   port: number;
   maxDramaPages: number;
   maxResultPages: number;
@@ -494,7 +503,6 @@ function parseArgs(argv: string[]): CliOptions {
     startPinchTab: false,
     externalPinchTab: false,
     headed: true,
-    manualLogin: true,
     port: Number(process.env.PINCHTAB_PORT || 9877),
     maxDramaPages: 100,
     maxResultPages: 1,
@@ -506,11 +514,6 @@ function parseArgs(argv: string[]): CliOptions {
     if (arg === "--help" || arg === "-h") options.help = true;
     else if (arg === "--check-config") options.checkConfig = true;
     else if (arg === "--facebook-check") options.facebookCheck = true;
-    else if (arg.startsWith("--facebook-probe-uploader-account=")) {
-      options.facebookProbeAccount = cleanText(
-        arg.slice("--facebook-probe-uploader-account=".length),
-      );
-    }
     else if (arg.startsWith("--facebook-check-account=")) {
       options.facebookCheck = true;
       options.facebookCheckAccount = cleanText(arg.slice("--facebook-check-account=".length));
@@ -523,14 +526,14 @@ function parseArgs(argv: string[]): CliOptions {
     } else if (arg === "--headless") options.headed = false;
     else if (arg === "--headed") options.headed = true;
     else if (arg.startsWith("--port=")) options.port = Number(arg.slice(7));
-    // Compatibility no-ops. Page top-up and visible-browser verification
-    // waiting are enabled by default.
-    else if (
-      arg === "--facebook-pages-setup" ||
-      arg === "--manual-login" ||
-      arg.startsWith("--download-count=")
-    ) {
-      continue;
+    else if (arg.startsWith("--proxy=")) {
+      const code = cleanText(arg.slice("--proxy=".length)).toUpperCase();
+      if (!code) throw new AppError("BAD_ARGUMENT", "--proxy 不能为空");
+      options.proxyCode = code;
+    } else if (arg.startsWith("--region=")) {
+      const code = cleanText(arg.slice("--region=".length)).toUpperCase();
+      if (!code) throw new AppError("BAD_ARGUMENT", "--region 不能为空");
+      options.proxyCode = code;
     }
     else if (arg.startsWith("--max-drama-pages=")) {
       options.maxDramaPages = Number(arg.slice(18));
@@ -567,12 +570,6 @@ function parseArgs(argv: string[]): CliOptions {
   if (options.facebookCheckAccount !== undefined && !options.facebookCheckAccount) {
     throw new AppError("BAD_ARGUMENT", "--facebook-check-account 必须指定账号");
   }
-  if (options.facebookProbeAccount !== undefined && !options.facebookProbeAccount) {
-    throw new AppError(
-      "BAD_ARGUMENT",
-      "--facebook-probe-uploader-account 必须指定账号",
-    );
-  }
 
   return options;
 }
@@ -582,7 +579,7 @@ function printHelp(): void {
 短剧推广视频自动发布
 
 用法:
-  node --experimental-strip-types index.ts [options]
+  node --experimental-strip-types publish.ts [options]
 
 默认行为:
   只准备短剧文案和视频，不创建主页、不登录 Facebook、不发布。
@@ -597,11 +594,11 @@ function printHelp(): void {
   --facebook-check     登录 Facebook，按 config.json 补齐主页并检查，不发布
   --facebook-check-account=<账号>
                        只登录并检查指定 Facebook 账号，不发布
-  --facebook-probe-uploader-account=<账号>
-                       逐个主页探测 Bulk upload 编辑器，不选择文件、不发布
   --headless           使用无头浏览器（首次登录不建议）
   --headed             使用有头浏览器（默认）
   --port=9877          PinchTab 管理服务端口
+  --proxy=SG           所有 profile 使用指定地区的网络出口
+  --region=SG          与 --proxy 相同
   --max-drama-pages=100
   --max-result-pages=1
   --delay-min-ms=350
@@ -609,8 +606,8 @@ function printHelp(): void {
   -h, --help
 
 发布是无操作，除非同时传入 --yes。建议先运行：
-  node --experimental-strip-types index.ts --check-config
-  node --experimental-strip-types index.ts --prepare-only
+  node --experimental-strip-types publish.ts --check-config
+  node --experimental-strip-types publish.ts --prepare-only
 `);
 }
 
@@ -653,7 +650,12 @@ async function validateConfig(requireFacebookPlan: boolean): Promise<{
   const publishedRaw = await readJson<unknown>(PUBLISHED_PATH);
   const automation = await readJson<AutomationConfig>(AUTOMATION_CONFIG_PATH);
 
-  const positiveIntegerKeys: Array<keyof AutomationConfig> = [
+  const positiveIntegerKeys: Array<
+    | "dramaSelectionCount"
+    | "videosPerDrama"
+    | "facebookPagesPerAccount"
+    | "maxFacebookAccountProcesses"
+  > = [
     "dramaSelectionCount",
     "videosPerDrama",
     "facebookPagesPerAccount",
@@ -673,6 +675,14 @@ async function validateConfig(requireFacebookPlan: boolean): Promise<{
       "config.json 中 dramaSelectionCount × videosPerDrama 不能超过 50",
     );
   }
+  const sourceProfileName = cleanText(automation.sourceProfileName);
+  if (!sourceProfileName) {
+    throw new AppError(
+      "BAD_AUTOMATION_CONFIG",
+      "config.json 的 sourceProfileName 必须是非空字符串",
+    );
+  }
+  automation.sourceProfileName = sourceProfileName;
 
   if (!accounts.wangpaizhimei?.account || !accounts.wangpaizhimei.password) {
     throw new AppError("BAD_CONFIG", "accounts.json 缺少 wangpaizhimei.account/password");
@@ -703,7 +713,7 @@ async function validateConfig(requireFacebookPlan: boolean): Promise<{
     }
   }
   if (!Array.isArray(publishedRaw) || !publishedRaw.every((item) => typeof item === "string")) {
-    throw new AppError("BAD_CONFIG", "videos/published.json 必须是字符串数组");
+    throw new AppError("BAD_CONFIG", "published.json 必须是字符串数组");
   }
 
   const validHomepages = Array.isArray(homepages)
@@ -714,7 +724,7 @@ async function validateConfig(requireFacebookPlan: boolean): Promise<{
     if (!cleanText(binding.profileId) || !cleanText(binding.profileName)) {
       throw new AppError(
         "BAD_SOURCE_PROFILE",
-        "source-profile.json 必须包含非空的 profileId 和 profileName",
+        "video/source-profile.json 必须包含非空的 profileId 和 profileName",
       );
     }
   }
@@ -826,12 +836,7 @@ function discoverChromeBinary(): string {
 
   for (const candidate of candidates) {
     try {
-      execFileSync(candidate, ["--version"], {
-        encoding: "utf8",
-        windowsHide: true,
-        timeout: 5000,
-        stdio: ["ignore", "pipe", "ignore"],
-      });
+      accessSync(candidate, fsConstants.F_OK);
       return candidate;
     } catch {
       // Try next.
@@ -860,7 +865,11 @@ function renderRuntimeConfig(
     },
     browser: {
       binary: chromeBinary,
-      extraFlags: "--disable-gpu",
+      extraFlags: "--disable-gpu --lang=zh-CN --accept-lang=zh-CN,zh,en",
+      proxy: {
+        server: `http://127.0.0.1:${DYNAMIC_PROXY_PORT}`,
+        bypassList: ["localhost", "127.0.0.1", "::1"],
+      },
     },
     profiles: {
       baseDir: path.join(RUNTIME_DIR, "profiles"),
@@ -910,7 +919,7 @@ function renderRuntimeConfig(
         wrapContent: false,
       },
       attach: {
-        enabled: false,
+        enabled: true,
         allowHosts: ["127.0.0.1", "localhost", "::1"],
         allowSchemes: ["ws", "wss", "http", "https"],
       },
@@ -1058,7 +1067,7 @@ class PinchTabApi {
     return this.request("/health", { timeoutMs: 5000, retries: 0 });
   }
 
-  private async resolveBlockingBrowserDialog(
+  async resolveBlockingBrowserDialog(
     action: "accept" | "dismiss",
   ): Promise<boolean> {
     if (!this.tabId) return false;
@@ -1249,13 +1258,17 @@ class PinchTabApi {
     return this.recoverEvaluationTab();
   }
 
-  async evaluate<T>(expression: string, awaitPromise = true): Promise<T> {
+  async evaluate<T>(
+    expression: string,
+    awaitPromise = true,
+    timeoutMs = 45_000,
+  ): Promise<T> {
     let lastError: unknown;
     for (let attempt = 0; attempt < 8; attempt++) {
       try {
         const result = await this.request<Record<string, unknown>>("/evaluate", {
           body: { expression, awaitPromise },
-          timeoutMs: 45000,
+          timeoutMs,
           retries: 1,
         });
         if ("result" in result) return result.result as T;
@@ -1325,6 +1338,8 @@ class PinchTabApi {
             timeout = setTimeout(() => finish(false), ${watchMs});
             check();
           })`,
+          true,
+          watchMs + 2_000,
         );
         if (ok) return;
       } catch {
@@ -2275,277 +2290,18 @@ class PinchTabApi {
     }
   }
 
-  private async probeVideoRangeSupport(url: string): Promise<number | null> {
-    try {
-      const response = await fetch(url, {
-        headers: {
-          Accept: "video/mp4,video/*;q=0.9,*/*;q=0.5",
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36",
-          Range: "bytes=0-0",
-        },
-        signal: AbortSignal.timeout(20_000),
-      });
-      const contentRange = response.headers.get("content-range") || "";
-      await response.body?.cancel().catch(() => undefined);
-      if (response.status !== 206) return null;
-      const match = contentRange.match(/bytes\s+0-0\/(\d+)/i);
-      const totalSize = Number(match?.[1] || 0);
-      return Number.isSafeInteger(totalSize) && totalSize > 0 ? totalSize : null;
-    } catch {
-      return null;
-    }
-  }
-
-  private async cleanupVideoDownloadParts(temporary: string): Promise<void> {
-    await unlink(temporary).catch(() => undefined);
-    const directory = path.dirname(temporary);
-    const prefix = `${path.basename(temporary)}.chunk-`;
-    const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
-    await Promise.all(
-      entries
-        .filter((entry) => entry.isFile() && entry.name.startsWith(prefix))
-        .map((entry) => unlink(path.join(directory, entry.name)).catch(() => undefined)),
-    );
-  }
-
-  private async downloadVideoRangeChunk(
-    url: string,
-    chunkPath: string,
-    start: number,
-    end: number,
-  ): Promise<void> {
-    const expectedSize = end - start + 1;
-    let lastError: unknown;
-    for (let attempt = 0; attempt < VIDEO_DOWNLOAD_CHUNK_RETRIES; attempt++) {
-      let existingSize = (await stat(chunkPath).catch(() => ({ size: 0 }))).size;
-      if (existingSize > expectedSize) {
-        await unlink(chunkPath).catch(() => undefined);
-        existingSize = 0;
-      }
-      if (existingSize === expectedSize) return;
-      const requestStart = start + existingSize;
-      try {
-        const response = await fetch(url, {
-          headers: {
-            Accept: "video/mp4,video/*;q=0.9,*/*;q=0.5",
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36",
-            Range: `bytes=${requestStart}-${end}`,
-          },
-          signal: AbortSignal.timeout(120_000),
-        });
-        if (response.status !== 206 || !response.body) {
-          throw new Error(`Range 请求返回 ${response.status}`);
-        }
-        const contentRange = response.headers.get("content-range") || "";
-        if (!new RegExp(`^bytes\\s+${requestStart}-${end}/`, "i").test(contentRange)) {
-          throw new Error(`Range 响应不匹配：${contentRange || "无 Content-Range"}`);
-        }
-        let transferred = 0;
-        const counter = new Transform({
-          transform(chunk, _encoding, callback) {
-            transferred += chunk.length;
-            callback(null, chunk);
-          },
-        });
-        await pipeline(
-          Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]),
-          counter,
-          createWriteStream(chunkPath, { flags: existingSize > 0 ? "a" : "w" }),
-        );
-        const finalSize = (await stat(chunkPath)).size;
-        if (finalSize === expectedSize) return;
-        lastError = new Error(
-          `分片不完整：${finalSize}/${expectedSize} bytes（本次 ${transferred} bytes）`,
-        );
-      } catch (error) {
-        lastError = error;
-        const currentSize = (await stat(chunkPath).catch(() => ({ size: 0 }))).size;
-        if (currentSize >= expectedSize) return;
-      }
-    }
-    throw lastError instanceof Error
-      ? lastError
-      : new Error(`视频分片下载失败：${start}-${end}`);
-  }
-
-  private async downloadVideoInParallel(
-    url: string,
-    temporary: string,
-    totalSize: number,
-  ): Promise<void> {
-    const chunkCount = Math.ceil(totalSize / VIDEO_DOWNLOAD_CHUNK_SIZE);
-    const chunkPaths = Array.from({ length: chunkCount }, (_, index) =>
-      `${temporary}.chunk-${String(index).padStart(4, "0")}`,
-    );
-    let nextIndex = 0;
-    let completed = 0;
-    log(
-      `视频并行下载：${(totalSize / 1024 / 1024).toFixed(1)} MB，${chunkCount} 个分片，并发 ${VIDEO_DOWNLOAD_CONCURRENCY}`,
-    );
-    const worker = async (): Promise<void> => {
-      for (;;) {
-        const index = nextIndex++;
-        if (index >= chunkCount) return;
-        const start = index * VIDEO_DOWNLOAD_CHUNK_SIZE;
-        const end = Math.min(totalSize - 1, start + VIDEO_DOWNLOAD_CHUNK_SIZE - 1);
-        await this.downloadVideoRangeChunk(url, chunkPaths[index], start, end);
-        completed++;
-        debug(`视频分片完成 ${completed}/${chunkCount}`);
-      }
-    };
-    await Promise.all(
-      Array.from(
-        { length: Math.min(VIDEO_DOWNLOAD_CONCURRENCY, chunkCount) },
-        worker,
-      ),
-    );
-
-    await unlink(temporary).catch(() => undefined);
-    try {
-      for (const [index, chunkPath] of chunkPaths.entries()) {
-        await pipeline(
-          createReadStream(chunkPath),
-          createWriteStream(temporary, { flags: index === 0 ? "w" : "a" }),
-        );
-      }
-      const finalSize = (await stat(temporary)).size;
-      if (finalSize !== totalSize) {
-        throw new Error(`合并后大小不一致：${finalSize}/${totalSize} bytes`);
-      }
-    } catch (error) {
-      await unlink(temporary).catch(() => undefined);
-      throw error;
-    }
-    await Promise.all(chunkPaths.map((chunkPath) => unlink(chunkPath).catch(() => undefined)));
-    log(`视频下载完成：${(totalSize / 1024 / 1024).toFixed(1)} MB`);
-  }
-
   async download(url: string, filePath: string): Promise<void> {
-    await mkdir(path.dirname(filePath), { recursive: true });
-    const temporary = `${filePath}.part`;
-    const metadataPath = `${filePath}.part.json`;
-    try {
-      let offset = 0;
-      let metadata: {
-        url?: string;
-        mode?: "parallel" | "sequential";
-        totalSize?: number;
-        chunkSize?: number;
-      } = {};
-      try {
-        metadata = await readJson(metadataPath);
-        if (metadata.url !== url) {
-          await this.cleanupVideoDownloadParts(temporary);
-          offset = 0;
-        } else if (
-          metadata.mode === "parallel" &&
-          Number.isSafeInteger(metadata.totalSize) &&
-          Number(metadata.totalSize) > 0 &&
-          metadata.chunkSize === VIDEO_DOWNLOAD_CHUNK_SIZE
-        ) {
-          await this.downloadVideoInParallel(
-            url,
-            temporary,
-            Number(metadata.totalSize),
-          );
-          await rename(temporary, filePath);
-          await unlink(metadataPath).catch(() => undefined);
-          return;
-        } else {
-          offset = (await stat(temporary)).size;
-        }
-        debug(`发现临时视频文件，从 ${(offset / 1024 / 1024).toFixed(1)} MB 处续传`);
-      } catch {
-        offset = 0;
-        if (await fileExists(temporary)) {
-          await unlink(temporary).catch(() => undefined);
-        }
-      }
-
-      if (offset === 0) {
-        const totalSize = await this.probeVideoRangeSupport(url);
-        if (totalSize && totalSize >= VIDEO_DOWNLOAD_CHUNK_SIZE * 2) {
-          await writeJsonAtomic(metadataPath, {
-            url,
-            mode: "parallel",
-            totalSize,
-            chunkSize: VIDEO_DOWNLOAD_CHUNK_SIZE,
-          });
-          await this.downloadVideoInParallel(url, temporary, totalSize);
-          await rename(temporary, filePath);
-          await unlink(metadataPath).catch(() => undefined);
-          return;
-        }
-      }
-      await writeJsonAtomic(metadataPath, { url, mode: "sequential" });
-
-      for (let attempt = 0; attempt < 12; attempt++) {
-        const response = await fetch(url, {
-          headers: {
-            Accept: "video/mp4,video/*;q=0.9,*/*;q=0.5",
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36",
-            ...(offset > 0 ? { Range: `bytes=${offset}-` } : {}),
-          },
-          signal: AbortSignal.timeout(120000),
+    await downloadVideoFromWangpaizhimei(url, filePath, {
+      fallbackDownload: async (targetUrl, targetPath) => {
+        await this.request("/download", {
+          query: { url: targetUrl, output: "file", path: targetPath },
+          timeoutMs: 45000,
         });
-        if (response.status === 416 && offset > 0) break;
-        if (!response.ok || !response.body) {
-          throw new Error(`CDN responded ${response.status}`);
-        }
-
-        const append = offset > 0 && response.status === 206;
-        if (offset > 0 && !append) offset = 0;
-        const expected = Number(response.headers.get("content-length") || 0);
-        let transferred = 0;
-        const counter = new Transform({
-          transform(chunk, _encoding, callback) {
-            transferred += chunk.length;
-            callback(null, chunk);
-          },
-        });
-        try {
-          await pipeline(
-            Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]),
-            counter,
-            createWriteStream(temporary, { flags: append ? "a" : "w" }),
-          );
-        } catch (streamError) {
-          const currentSize = (await stat(temporary).catch(() => ({ size: offset }))).size;
-          if (currentSize <= offset) throw streamError;
-        }
-
-        const currentSize = (await stat(temporary)).size;
-        offset = currentSize;
-        if (expected === 0 || transferred >= expected) {
-          log(`视频下载完成：${(currentSize / 1024 / 1024).toFixed(1)} MB`);
-          break;
-        }
-        log(
-          `视频分片下载 ${attempt + 1}/12：${(currentSize / 1024 / 1024).toFixed(1)} MB`,
-        );
-      }
-      if (offset === 0) {
-        throw new Error("下载后文件为空");
-      }
-      await rename(temporary, filePath);
-      await unlink(metadataPath).catch(() => undefined);
-    } catch (directError) {
-      warn(`CDN 直连下载失败，改用 PinchTab 浏览器会话：${(directError as Error).message}`);
-      await this.request("/download", {
-        query: {
-          url,
-          output: "file",
-          path: filePath,
-        },
-        timeoutMs: 45000,
-      });
-    }
-    if (!(await fileExists(filePath))) {
-      throw new AppError("DOWNLOAD_FAILED", `PinchTab 未生成下载文件：${filePath}`);
-    }
+      },
+      log,
+      debug,
+      warn,
+    });
   }
 }
 
@@ -2776,114 +2532,6 @@ class ProfileManager {
       throw new AppError("PROFILE_CREATE_FAILED", `创建 profile ${name} 时未返回 ID`);
     }
     return { ...created, name: created.name || name };
-  }
-
-  private async terminateExistingProfileChrome(
-    profile: ProfileSummary,
-    profileDir: string,
-  ): Promise<void> {
-    if (process.platform !== "win32") return;
-    const powershell = path.join(
-      process.env.SystemRoot || "C:\\Windows",
-      "System32",
-      "WindowsPowerShell",
-      "v1.0",
-      "powershell.exe",
-    );
-    const escapedDir = profileDir.replace(/'/g, "''");
-    let output = "";
-    try {
-      output = execFileSync(
-        powershell,
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "Get-CimInstance Win32_Process -Filter \"Name = 'chrome.exe'\" | " +
-            `Where-Object { $_.CommandLine -like '*--user-data-dir=${escapedDir}*' -and ` +
-            "$_.CommandLine -notmatch '--type=' } | " +
-            "Select-Object -ExpandProperty ProcessId | ConvertTo-Json -Compress",
-        ],
-        { encoding: "utf8", windowsHide: true, timeout: 15_000 },
-      ).trim();
-    } catch (error) {
-      debug(
-        `无法扫描 profile ${profile.name} 的残留 Chrome，继续清理锁文件：${
-          (error as Error).message
-        }`,
-      );
-    }
-    const processIds = [...new Set((output.match(/\d+/g) || []).map(Number))].filter(
-      (pid) => Number.isInteger(pid) && pid > 4,
-    );
-    if (processIds.length > 0) {
-      warn(
-        `清理 profile ${profile.name} 的残留 Chrome：${processIds.join(" / ")}`,
-      );
-    }
-    for (const pid of processIds) {
-      try {
-        execFileSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
-          stdio: "ignore",
-          windowsHide: true,
-          timeout: 15_000,
-        });
-      } catch {
-        // The process may already have exited.
-      }
-    }
-    for (const name of [
-      "SingletonLock",
-      "SingletonCookie",
-      "SingletonSocket",
-      "DevToolsActivePort",
-    ]) {
-      await unlink(path.join(profileDir, name)).catch(() => undefined);
-    }
-    if (processIds.length > 0) await sleep(500);
-  }
-
-  private async stopExistingInstanceByName(name: string): Promise<void> {
-    const instances = await this.manager
-      .request<Array<Record<string, unknown>>>("/instances", {
-        timeoutMs: 10_000,
-        retries: 0,
-      })
-      .catch(() => []);
-    const existing = instances.find(
-      (instance) =>
-        cleanText(instance.name) === name ||
-        cleanText(instance.profileName) === name,
-    );
-    const instanceId = cleanText(existing?.id);
-    if (!instanceId) return;
-    warn(`停止同名旧 profile 实例：${name} (${instanceId})`);
-    await this.manager
-      .request(`/instances/${encodeURIComponent(instanceId)}/stop`, {
-        body: {},
-        timeoutMs: 30_000,
-        retries: 0,
-      })
-      .catch(() => undefined);
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      const current = await this.manager
-        .request<Array<Record<string, unknown>>>("/instances", {
-          timeoutMs: 5_000,
-          retries: 0,
-        })
-        .catch(() => []);
-      if (
-        !current.some(
-          (instance) =>
-            cleanText(instance.name) === name ||
-            cleanText(instance.profileName) === name,
-        )
-      ) {
-        return;
-      }
-      await sleep(500);
-    }
   }
 
   async startProfile(profile: ProfileSummary): Promise<PinchTabApi> {
@@ -3497,7 +3145,11 @@ async function clickWangEnglishFilter(api: PinchTabApi): Promise<void> {
         return labels.length >= 12 &&
           labels.every((label) => label.length > 0 && label.length <= 12);
       });
-    const sibling = english?.parentElement?.children[1];
+    const sibling = english?.parentElement
+      ? [...english.parentElement.children].find(
+        (child) => child !== english && clean(child.innerText),
+      )
+      : undefined;
     if (!english || !sibling) return false;
     return getComputedStyle(english).color !== getComputedStyle(sibling).color;
   })()`);
@@ -3560,7 +3212,11 @@ async function clickWangEnglishFilter(api: PinchTabApi): Promise<void> {
           return labels.length >= 12 &&
             labels.every((label) => label.length > 0 && label.length <= 12);
         });
-      const sibling = english?.parentElement?.children[1];
+      const sibling = english?.parentElement
+        ? [...english.parentElement.children].find(
+          (child) => child !== english && clean(child.innerText),
+        )
+        : undefined;
       if (!english || !sibling ||
         getComputedStyle(english).color === getComputedStyle(sibling).color) {
         return false;
@@ -3780,36 +3436,6 @@ async function extractPromotion(api: PinchTabApi): Promise<{
     );
   }
   return { title, ...data, detailUrl };
-}
-
-async function extractWangFirstEpisodeVideoUrl(
-  api: PinchTabApi,
-): Promise<string> {
-  await api.waitForExpression(
-    `(() => {
-      const video = document.querySelector('video[mediatype="video"]') ||
-        document.querySelector('video');
-      const src = video?.currentSrc || video?.src ||
-        video?.querySelector('source')?.src || '';
-      return /^https?:\\/\\//i.test(src);
-    })()`,
-    30_000,
-    "王牌智媒第一集视频地址",
-  );
-  const url = await api.evaluate<string | null>(`(() => {
-    const video = document.querySelector('video[mediatype="video"]') ||
-      document.querySelector('video');
-    const src = video?.currentSrc || video?.src ||
-      video?.querySelector('source')?.src || '';
-    return /^https?:\\/\\//i.test(src) ? src : null;
-  })()`);
-  if (!url) {
-    throw new AppError(
-      "WANG_FIRST_EPISODE_VIDEO_NOT_FOUND",
-      "王牌智媒任务详情中找不到第一集视频地址",
-    );
-  }
-  return url;
 }
 
 async function selectUnpublishedDramas(
@@ -5581,12 +5207,6 @@ async function ensureFacebookLogin(
     }
 
     if (!code) {
-      if (!options.manualLogin) {
-        throw new AppError(
-          "FACEBOOK_2FA_SECRET_MISSING",
-          "Facebook 要求 2FA，但账号未配置有效 6 位验证码或 TOTP 密钥。请在 accounts.json 填写 twoFactorSecret（或 2fa）后重试。",
-        );
-      }
       warn("未配置 TOTP 密钥，等待人工完成 Facebook 验证");
       await waitForFacebookManualTwoFactorCompletion(
         api,
@@ -8168,6 +7788,7 @@ async function submitCrossPageReel(
     marker: string,
     transitionExpression: string,
     label: string,
+    acceptLeaveDialog = false,
   ): Promise<void> => {
     await api.waitForExpression(
       `!!document.querySelector(${JSON.stringify(footerSelector)})`,
@@ -8185,19 +7806,41 @@ async function submitCrossPageReel(
       .action({ kind: "click", selector })
       .then(() => ({ ok: true as const }))
       .catch((error: unknown) => ({ ok: false as const, error }));
-    let transitioned = await api
-      .waitForExpression(transitionExpression, 25_000, label)
-      .then(() => true)
-      .catch(() => false);
+    const waitForTransition = async (timeoutMs: number): Promise<boolean> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (acceptLeaveDialog) {
+          const accepted = await api.resolveBlockingBrowserDialog("accept");
+          if (accepted) {
+            debug(`已确认跨主页 Reel 离开页面提示（${page.name}）`);
+          }
+        }
+        const remaining = Math.min(2_000, deadline - Date.now());
+        if (remaining <= 0) return false;
+        const ok = await api
+          .waitForExpression(transitionExpression, remaining, label)
+          .then(() => true)
+          .catch(() => false);
+        if (ok) return true;
+        await sleep(200);
+      }
+      return false;
+    };
+
+    let transitioned = await waitForTransition(25_000);
     if (!transitioned) {
       const clickResult = await clickRequest;
       if (!clickResult.ok) {
-        await api.dispatchPointerClick(selector).catch(() => undefined);
+        const acceptedDialog = acceptLeaveDialog
+          ? await api.resolveBlockingBrowserDialog("accept")
+          : false;
+        if (acceptedDialog) {
+          debug(`已确认跨主页 Reel 离开页面提示（${page.name}）`);
+        } else {
+          await api.dispatchPointerClick(selector).catch(() => undefined);
+        }
       }
-      transitioned = await api
-        .waitForExpression(transitionExpression, 15_000, label)
-        .then(() => true)
-        .catch(() => false);
+      transitioned = await waitForTransition(15_000);
     }
     if (!transitioned) {
       throw new AppError(
@@ -8220,6 +7863,7 @@ async function submitCrossPageReel(
     "share",
     resultStateExpression,
     `跨主页 Reel Share 生效（${page.name}）`,
+    true,
   );
   log("已点击 Share，等待发布结果");
 
@@ -8569,8 +8213,7 @@ async function publishCrossPageItem(
       throw new AppError("META_CROSSPAGE_ADD_VIDEO_NOT_FOUND", "找不到 Add Video");
     }
     await dismissCrossPageOverlays(suiteApi);
-    // PinchTab /upload 对单个文件有 5MB 上限，视频改用 CDP 直接写入文件输入框，
-    // 与旧版 Bulk upload reels 的做法保持一致。
+    // PinchTab /upload 对单个文件有 5MB 上限，视频改用 CDP 直接写入文件输入框。
     const videoInputSelector = await suiteApi.evaluate<string | null>(`(() => {
       ${cssPathFunction()}
       const inputs = [...document.querySelectorAll('input[type="file"]')]
@@ -8612,11 +8255,7 @@ async function publishCrossPageItem(
     log("视频上传完成，等待版权检测");
     await waitForFacebookCopyrightResult(suiteApi, primaryPage);
     log("版权检测已通过");
-    await fillBulkUploadDescription(
-      suiteApi,
-      0,
-      facebookReelDescription(item.selection),
-    );
+    await fillReelDescription(suiteApi, facebookReelDescription(item.selection));
     log("视频描述已填写");
     await submitCrossPageReel(suiteApi, primaryPage, onSubmitted);
     closeComposer = true;
@@ -8631,9 +8270,8 @@ async function publishCrossPageItem(
   }
 }
 
-async function fillBulkUploadDescription(
+async function fillReelDescription(
   api: PinchTabApi,
-  index: number,
   description: string,
 ): Promise<void> {
   for (let attempt = 1; attempt <= 4; attempt++) {
@@ -8651,7 +8289,7 @@ async function fillBulkUploadDescription(
       const editors = [...document.querySelectorAll(
         '[contenteditable="true"][role="textbox"], textarea[aria-label*="Write into the dialogue box"]'
       )].filter(visible);
-      const editor = editors[${index}];
+      const editor = editors[0];
       return editor
         ? { selector: cssPath(editor), text: String(editor.innerText || editor.value || '') }
         : null;
@@ -8677,7 +8315,7 @@ async function fillBulkUploadDescription(
         const editors = [...document.querySelectorAll(
           '[contenteditable="true"][role="textbox"], textarea[aria-label*="Write into the dialogue box"]'
         )].filter(visible);
-        const editor = editors[${index}];
+        const editor = editors[0];
         const actual = String(editor?.innerText || editor?.value || '')
           .normalize('NFKC')
           .toLocaleLowerCase('en-US')
@@ -8687,29 +8325,15 @@ async function fillBulkUploadDescription(
         return !!editor && actual.includes(expected);
       })()`,
       5_000,
-      `Bulk upload 第 ${index + 1} 条描述写入`,
+      "Reel 视频描述写入",
     ).then(() => true).catch(() => false);
     if (written) return;
-    const actualText = await api.evaluate<string | null>(`(() => {
-      const visible = (el) => {
-        const rect = el.getBoundingClientRect();
-        return rect.width > 1 && rect.height > 1;
-      };
-      const editor = [...document.querySelectorAll(
-        '[contenteditable="true"][role="textbox"], textarea[aria-label*="Write into the dialogue box"]'
-      )].filter(visible)[${index}];
-      return editor ? String(editor.innerText || editor.value || '') : null;
-    })()`).catch(() => null);
-    warn(
-      `Bulk upload 第 ${index + 1} 条描述写入后丢失，重新填写（${attempt}/4），实际内容：${JSON.stringify(
-        actualText?.slice(0, 160),
-      )}`,
-    );
+    warn(`Reel 视频描述写入后丢失，重新填写（${attempt}/4）`);
     await sleep(1_000);
   }
   throw new AppError(
-    "META_BUSINESS_BULK_DESCRIPTION_NOT_SET",
-    `Bulk upload reels 第 ${index + 1} 条视频描述连续四次写入失败`,
+    "META_REEL_DESCRIPTION_NOT_SET",
+    "Reel 视频描述连续四次写入失败",
   );
 }
 
@@ -9105,7 +8729,7 @@ async function runFacebookPublishing(
         error: (error as Error).message,
       });
       warn(`Facebook 账号处理失败 ${account.username}：${(error as Error).message}`);
-      if (options.manualLogin && api) {
+      if (api) {
         const currentUrl = await api.url().catch(() => "");
         warn(`可在可见浏览器中人工处理后重跑。当前页面：${currentUrl}`);
       }
@@ -9334,7 +8958,8 @@ async function closeRunningProjectProfiles(
       ...config.accounts.facebook.map((account) =>
         `facebook-${account.username}`.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60),
       ),
-      cleanText(sourceBinding?.profileName) || "short-drama-sources",
+      cleanText(sourceBinding?.profileName),
+      config.automation.sourceProfileName,
     ].filter(Boolean),
   );
   const profiles = await profileManager.manager.request<ProfileSummary[]>("/profiles");
@@ -9581,183 +9206,6 @@ async function runFacebookAccountsSequentially(
 
 type LoadedConfig = Awaited<ReturnType<typeof validateConfig>>;
 
-async function collectBusinessSuiteUploaderState(
-  api: PinchTabApi,
-): Promise<Record<string, unknown>> {
-  return api.evaluate<Record<string, unknown>>(`(() => {
-    const clean = (value) => (value || '').replace(/\\s+/g, ' ').trim();
-    const visible = (el) => {
-      const rect = el.getBoundingClientRect();
-      const style = getComputedStyle(el);
-      return rect.width > 1 && rect.height > 1 &&
-        style.display !== 'none' && style.visibility !== 'hidden';
-    };
-    const controls = [...document.querySelectorAll('button, a, [role="button"], [role="menuitem"]')]
-      .filter(visible)
-      .map((el) => ({
-        tag: el.tagName,
-        role: el.getAttribute('role') || '',
-        text: clean(el.innerText || el.getAttribute('aria-label')),
-        ariaLabel: clean(el.getAttribute('aria-label')),
-        disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
-      }))
-      .filter((item) => item.text)
-      .slice(0, 240);
-    const fileInputs = [...document.querySelectorAll('input[type="file"]')].map((el) => ({
-      accept: el.getAttribute('accept') || '',
-      multiple: !!el.multiple,
-      ariaLabel: clean(el.getAttribute('aria-label')),
-      title: clean(el.getAttribute('title')),
-      visible: visible(el),
-    }));
-    return {
-      title: document.title,
-      url: location.href,
-      bodyText: clean(document.body?.innerText || '').slice(0, 12000),
-      controls,
-      fileInputs,
-    };
-  })()`);
-}
-
-async function probeBusinessSuiteUploaderForPage(
-  pageApi: PinchTabApi,
-  page: FacebookPage,
-  options: CliOptions,
-): Promise<Record<string, unknown>> {
-  log(`探测子主页上传编辑器：${page.name}`);
-  const report: Record<string, unknown> = {
-    page: { id: page.id, name: page.name, url: page.url },
-  };
-  let suiteApi: PinchTabApi | undefined;
-  try {
-    await openFacebookProfileMenu(pageApi);
-    await selectFacebookProfileInSwitcher(pageApi, page.name);
-    await verifyFacebookActiveProfile(pageApi, page.name);
-    await pageApi.navigate(page.url);
-    await pageApi.waitForExpression(
-      `document.readyState === 'complete' && !!document.querySelector('[role="main"]')`,
-      FACEBOOK_AUTH_TIMEOUT_MS,
-      `Facebook 子主页 ${page.name}`,
-    );
-    await useFacebookPageIfPrompted(pageApi, page.name);
-    const businessUrl = await getMetaBusinessSuiteUrlForPage(pageApi, page);
-    suiteApi = await pageApi.openTab(businessUrl);
-    await suiteApi.waitForExpression(
-      `document.readyState === 'complete' && /Meta Business Suite/i.test(document.title)`,
-      120_000,
-      `Meta Business Suite 首页（${page.name}）`,
-    );
-    report.businessSuite = await collectBusinessSuiteUploaderState(suiteApi);
-
-    const moreSelector = await suiteApi.evaluate<string | null>(`(() => {
-      ${cssPathFunction()}
-      const clean = (value) => (value || '').replace(/\\s+/g, ' ').trim();
-      const visible = (el) => {
-        const rect = el.getBoundingClientRect();
-        const style = getComputedStyle(el);
-        return rect.width > 1 && rect.height > 1 &&
-          style.display !== 'none' && style.visibility !== 'hidden';
-      };
-      const more = [...document.querySelectorAll('button, [role="button"]')].find(
-        (el) => visible(el) && /^More$/i.test(clean(el.innerText || el.getAttribute('aria-label'))),
-      );
-      return more ? cssPath(more) : null;
-    })()`);
-    report.moreButtonFound = !!moreSelector;
-    if (!moreSelector) return report;
-
-    await suiteApi.action({ kind: "click", selector: moreSelector, mode: "dom" });
-    await sleep(1_500);
-    report.moreMenu = await collectBusinessSuiteUploaderState(suiteApi);
-
-    const bulkSelector = await suiteApi.evaluate<string | null>(`(() => {
-      ${cssPathFunction()}
-      const clean = (value) => (value || '').replace(/\\s+/g, ' ').trim();
-      const item = [...document.querySelectorAll(
-        '[role="menuitem"], button, [role="button"], a'
-      )].find((el) =>
-        /^Bulk upload reels?$/i.test(clean(el.innerText || el.getAttribute('aria-label')))
-      );
-      return item ? cssPath(item) : null;
-    })()`);
-    report.bulkUploadMenuItemFound = !!bulkSelector;
-    if (!bulkSelector) return report;
-
-    await suiteApi.action({ kind: "click", selector: bulkSelector, mode: "dom" }).catch((error) => {
-      const message = (error as Error).message || "";
-      if (
-        !/unexpected page navigation|navigation_changed/i.test(message) &&
-        (!(error instanceof PinchTabHttpError) || error.status !== 409)
-      ) {
-        throw error;
-      }
-    });
-    await suiteApi.waitForNetworkIdle(20_000).catch(() => undefined);
-    await jitter(options, 1);
-    await sleep(3_000);
-    report.composer = await collectBusinessSuiteUploaderState(suiteApi);
-    return report;
-  } catch (error) {
-    report.error = (error as Error).message;
-    return report;
-  } finally {
-    await suiteApi?.close();
-  }
-}
-
-async function probeFacebookUploaderPages(
-  profileManager: ProfileManager,
-  config: LoadedConfig,
-  options: CliOptions,
-): Promise<void> {
-  const account = config.accounts.facebook.find(
-    (item) => item.username === options.facebookProbeAccount,
-  );
-  if (!account) {
-    throw new AppError(
-      "FACEBOOK_PROBE_ACCOUNT_NOT_FOUND",
-      `accounts.json 中找不到 Facebook 账号 ${options.facebookProbeAccount}`,
-    );
-  }
-  setLogContext(account.username);
-  const profileName =
-    `facebook-${account.username}`.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 60);
-  const profile = await profileManager.ensureProfile(
-    profileName,
-    `Facebook automation for ${account.username}`,
-    account.profileId,
-  );
-  const api = await profileManager.startProfile(profile);
-  await ensureFacebookLogin(api, account, options);
-  await saveFacebookProfileId(ACCOUNTS_PATH, account.username, profile.id);
-  const discoveredPages = await discoverFacebookPages(api, options);
-  const pages = await ensureFiveDramaFacebookPages(
-    api,
-    discoveredPages,
-    config.homepages,
-    config.automation.facebookPagesPerAccount,
-    options,
-  );
-  const currentTab = await api.request<{ tabId?: string }>("/url", {
-    timeoutMs: 5_000,
-    retries: 0,
-  }).catch(() => undefined);
-  const pageApi = currentTab?.tabId ? api.withTab(currentTab.tabId) : api;
-  const results: Array<Record<string, unknown>> = [];
-  for (const page of pages) {
-    results.push(await probeBusinessSuiteUploaderForPage(pageApi, page, options));
-  }
-  const reportPath = path.join(LOG_DIR, "facebook-uploader-probe.json");
-  await writeJsonAtomic(reportPath, {
-    account: account.username,
-    profileId: profile.id,
-    generatedAt: new Date().toISOString(),
-    results,
-  });
-  log(`上传编辑器探测完成：${reportPath}`);
-}
-
 async function checkFacebookAccounts(
   profileManager: ProfileManager,
   config: LoadedConfig,
@@ -9843,6 +9291,26 @@ async function main(): Promise<void> {
     printHelp();
     return;
   }
+  if (options.proxyCode) {
+    const regions = await loadProxyRegions();
+    const region = regions.find((item) => item.code === options.proxyCode);
+    if (!region) {
+      throw new AppError(
+        "BAD_ARGUMENT",
+        `未知代理地区：${options.proxyCode}。可选：${regions.map((item) => item.code).join(" / ")}`,
+      );
+    }
+    try {
+      await assertProxyPortListening(DYNAMIC_PROXY_PORT, region.name);
+    } catch (error) {
+      if (error instanceof ProxyPortNotReadyError) {
+        throw new AppError(error.code, error.message);
+      }
+      throw error;
+    }
+    await selectProxyRegion(region.code);
+    options.proxyRegion = region;
+  }
 
   const config = await validateConfig(!options.prepareOnly);
   if (options.checkConfig) {
@@ -9857,6 +9325,11 @@ async function main(): Promise<void> {
     const chrome = discoverChromeBinary();
     log(`PinchTab：${binary}`);
     log(`Chrome：${chrome}`);
+    if (options.proxyRegion) {
+      log(
+        `代理出口：${options.proxyRegion.name}（${options.proxyRegion.code}，Clash 动态组）`,
+      );
+    }
     return;
   }
 
@@ -9906,10 +9379,6 @@ async function main(): Promise<void> {
     profileManager = new ProfileManager(manager, runtime.token, options);
     if (options.confirmPublish) {
       await closeRunningProjectProfiles(profileManager, config);
-    }
-    if (options.facebookProbeAccount) {
-      await probeFacebookUploaderPages(profileManager, config, options);
-      return;
     }
     if (options.facebookCheck) {
       await checkFacebookAccounts(profileManager, config, options);
@@ -9965,12 +9434,15 @@ async function main(): Promise<void> {
       const storedSourceProfile = (await fileExists(SOURCE_PROFILE_PATH))
         ? await readJson<SourceProfileBinding>(SOURCE_PROFILE_PATH)
         : undefined;
-      const serviceProfileName =
-        cleanText(storedSourceProfile?.profileName) || "short-drama-sources";
+      const serviceProfileName = config.automation.sourceProfileName;
+      const preferredSourceProfileId =
+        cleanText(storedSourceProfile?.profileName) === serviceProfileName
+          ? cleanText(storedSourceProfile?.profileId) || undefined
+          : undefined;
       const serviceProfile = await profileManager.ensureProfile(
         serviceProfileName,
         "Shared profile for short-drama source collection",
-        cleanText(storedSourceProfile?.profileId) || undefined,
+        preferredSourceProfileId,
       );
       sourceProfile = serviceProfile;
       sourceProfileStopped = false;
@@ -10089,7 +9561,8 @@ async function main(): Promise<void> {
             const filePath = creativeFilePaths(candidate.title, 1)[0];
             let downloaded = await existingCreativesForSelection(candidate, 1);
             if (downloaded.length === 0) {
-              const videoUrl = await extractWangFirstEpisodeVideoUrl(wangTab);
+              const videoUrl =
+                await extractWangpaizhimeiFirstEpisodeVideoUrl(wangTab);
               await wangTab.download(videoUrl, filePath);
               downloaded = [{
                 title: candidate.title,
@@ -10207,6 +9680,12 @@ async function main(): Promise<void> {
 
     if (options.prepareOnly) {
       log("已指定 --prepare-only，不执行 Facebook 登录、主页创建或发布");
+      return;
+    }
+    if (!options.confirmPublish) {
+      log(
+        "素材准备完成。未执行 Facebook 登录、主页创建或发布；确认后请加 --yes 重跑。",
+      );
       return;
     }
 

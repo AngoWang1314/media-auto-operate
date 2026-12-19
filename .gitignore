@@ -1,0 +1,11 @@
+.pinchtab/
+facebook/logs/
+video/*.mp4
+video/*.part*
+video/*.tmp
+video/*.mov
+video/*.webm
+video/wangpaizhimei/
+facebook/source-cache.json
+facebook/publish-state.json
+proxy/session.json
