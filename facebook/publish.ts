@@ -1334,7 +1334,7 @@ class PinchTabApi {
               attributes: true,
               characterData: true,
             });
-            interval = setInterval(check, 120);
+            interval = setInterval(check, 60);
             timeout = setTimeout(() => finish(false), ${watchMs});
             check();
           })`,
@@ -7586,7 +7586,7 @@ async function selectCrossPageTargets(
       break;
     }
     selectedNames.push(result.label);
-    await sleep(150);
+    await sleep(60);
   }
   throw new AppError(
     "META_CROSSPAGE_TARGET_SELECTION_INCOMPLETE",
@@ -7635,7 +7635,6 @@ async function dismissCrossPageOverlays(api: PinchTabApi): Promise<void> {
   })()`).catch(() => 0);
   if (closed > 0) {
     log(`已关闭跨主页编辑器引导横幅：${closed} 个`);
-    await sleep(800);
   }
 }
 
@@ -7799,6 +7798,7 @@ async function submitCrossPageReel(
       .action({ kind: "click", selector })
       .then(() => ({ ok: true as const }))
       .catch((error: unknown) => ({ ok: false as const, error }));
+    if (acceptLeaveDialog) await sleep(200);
     const waitForTransition = async (timeoutMs: number): Promise<boolean> => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
@@ -8588,7 +8588,6 @@ async function runFacebookPublishing(
           );
           if (isFacebookHumanVerificationTimeout(error)) break;
         }
-        await jitter(options, 1.5);
       }
     } catch (error) {
       completed = false;
@@ -8617,7 +8616,6 @@ async function runFacebookPublishing(
       }
       if (isFacebookHumanVerificationTimeout(error)) break;
     }
-    await jitter(options, 3);
   }
 
   if (!completed) {
@@ -9067,7 +9065,6 @@ async function runFacebookAccountsSequentially(
       await waitForManualFacebookProfileClose(manager, profile, account.username);
       break;
     }
-    await jitter(options, 3);
   }
   return results;
 }
